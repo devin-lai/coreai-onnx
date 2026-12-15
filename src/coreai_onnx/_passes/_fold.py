@@ -12,7 +12,8 @@ import numpy as np
 import onnx
 from onnx import numpy_helper
 
-from .._utils import apply_graphs_topdown, iter_subgraph_inputs
+from .._utils import apply_graphs_topdown, iter_subgraph_inputs, tensor_array
+from ._model import _raw_data_exceeds
 
 # Ops we attempt to fold when all inputs are statically known.
 _FOLDABLE = {
@@ -120,26 +121,38 @@ def _fold_constants_graph(
     warned about here: this function runs at a recursion depth that varies with
     subgraph nesting, so a fixed ``stacklevel`` could never attribute the
     warning to the user's frame. fold_constants() emits the aggregate warning."""
-    from onnx.reference import ReferenceEvaluator
-
     # Initializers stay as protos; arrays materialize lazily (and only below
     # the size cap) so folding never duplicates the full weight set in memory.
     init_protos: dict[str, onnx.TensorProto] = {i.name: i for i in g.initializer}
     init_cache: dict[str, np.ndarray] = {}
 
-    def _initializer_nbytes(t: onnx.TensorProto) -> int:
-        if t.raw_data:
-            return len(t.raw_data)
+    def _oversized_initializer(t: onnx.TensorProto) -> bool:
+        if t.HasField("raw_data"):
+            # Avoid reading a giant weight just to skip it. Check the actual
+            # length too if the shape could understate a malformed payload.
+            return (
+                _raw_data_exceeds(t, _FOLD_SIZE_LIMIT)
+                or len(t.raw_data) > _FOLD_SIZE_LIMIT
+            )
         itemsize = onnx.helper.tensor_dtype_to_np_dtype(t.data_type).itemsize
-        return math.prod(t.dims) * itemsize
+        return math.prod(t.dims) * itemsize > _FOLD_SIZE_LIMIT
 
     def _initializer_array(name: str) -> np.ndarray:
         arr = init_cache.get(name)
         if arr is None:
-            arr = init_cache[name] = numpy_helper.to_array(init_protos[name])
+            arr = init_cache[name] = tensor_array(init_protos[name])
         return arr
 
     shadowed_inputs.extend({vi.name for vi in g.input} & init_protos.keys())
+    # The first fold must be a Shape or have all its inputs in the initializer
+    # table (including zero-input Constant). Avoid building shape and use-count
+    # tables for graphs such as CNNs that have no starting point.
+    if not any(
+        n.op_type == "Shape"
+        or (n.op_type in _FOLDABLE and all(i in init_protos for i in n.input))
+        for n in g.node
+    ):
+        return
     static_shapes: dict[str, tuple[int, ...]] = {}
     for vi in list(g.input) + list(g.value_info):
         tt = vi.type.tensor_type
@@ -167,7 +180,7 @@ def _fold_constants_graph(
             attr = node.attribute[0]
             if attr.name == "value":
                 # C4: tensor-valued Constant — fast path
-                return {node.output[0]: numpy_helper.to_array(attr.t)}
+                return {node.output[0]: tensor_array(attr.t)}
             # C4: non-tensor Constant (value_float, value_int, etc.) — fall
             # through to the ReferenceEvaluator path below; "Constant" is in
             # _FOLDABLE and node.input is empty so the all-inputs-known check
@@ -187,7 +200,7 @@ def _fold_constants_graph(
         # Size-cap inputs before materializing anything (folded values were
         # already capped when produced).
         if any(
-            i not in folded and _initializer_nbytes(init_protos[i]) > _FOLD_SIZE_LIMIT
+            i not in folded and _oversized_initializer(init_protos[i])
             for i in node.input
         ):
             return None
@@ -196,6 +209,8 @@ def _fold_constants_graph(
         }
         if _oversized_result(node, feeds):
             return None
+        from onnx.reference import ReferenceEvaluator
+
         node_model = onnx.helper.make_model(
             onnx.helper.make_graph(
                 [node],
@@ -237,6 +252,8 @@ def _fold_constants_graph(
                     if name in used_by_kept or name in graph_outputs:
                         new_initializers.append((name, arr))
 
+    if len(kept) == len(g.node):
+        return
     del g.node[:]
     g.node.extend(kept)
     for name, arr in new_initializers:

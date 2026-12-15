@@ -131,59 +131,43 @@ def replace_transpose(
 _CONCAT_CHUNK = 8
 
 
-def _static_concat_with_pad_where(
-    vals: list[Value], shapes: list[list[int]], axis: int
-) -> Value:
-    out_shape = shapes[0].copy()
-    out_shape[axis] = sum(shape[axis] for shape in shapes)
+def _static_concat(vals: list[Value], shapes: list[list[int]], axis: int) -> Value:
+    """Assemble disjoint padded slices for static inputs.
 
-    # Xcode's Performance runner initializes static tensor concat through
-    # MPSGraph's GPU ConcatOpHandler, which aborts on common channel-concat
-    # image models. Assemble static concat with pad+where instead.
-    zero = coreai.constant(0, dtype=tensor_type(vals[0]).element_type)
-    result: Value = coreai.broadcast_to(zero, np.array(out_shape, dtype=np.int32))
-    true = coreai.constant(True, dtype=np.bool_)
-    false = coreai.constant(False, dtype=np.bool_)
+    Xcode's Performance runner can abort in MPSGraph's native Concat handler
+    when compiling channel concatenations on image models.
+    Integer slices can be added. For floats, selecting the slices preserves
+    signed zeros, and it also works for bools. The selection mask only varies
+    along the concat axis, even for large feature maps.
+    """
+    parts = [(v, s[axis]) for v, s in zip(vals, shapes, strict=True) if s[axis]]
+    if not parts:
+        return vals[0]  # All inputs have the same empty shape.
+    if len(parts) == 1:
+        return parts[0][0]
+
+    rank = len(shapes[0])
+    total = sum(size for _, size in parts)
+    elem = tensor_type(vals[0]).element_type
+    use_add = isinstance(elem, IntegerType) and elem.width != 1
+    zero = coreai.constant(0, dtype=elem)
     offset = 0
-    for val, shape in zip(vals, shapes, strict=True):
-        if shape[axis] == 0:
-            continue
-        padding = np.zeros(2 * len(out_shape), dtype=np.uint32)
+    result: Value
+    for val, size in parts:
+        padding = np.zeros(2 * rank, dtype=np.uint32)
         padding[2 * axis] = offset
-        padding[2 * axis + 1] = out_shape[axis] - offset - shape[axis]
+        padding[2 * axis + 1] = total - offset - size
         padded = coreai.pad(val, padding, zero)
-        mask = coreai.pad(
-            coreai.broadcast_to(true, np.array(shape, dtype=np.int32)),
-            padding,
-            false,
-        )
-        result = coreai.broadcasting_where(mask, padded, result)
-        offset += shape[axis]
-    return result
-
-
-def _static_concat_with_pad_add(
-    vals: list[Value], shapes: list[list[int]], axis: int
-) -> Value:
-    out_shape = shapes[0].copy()
-    out_shape[axis] = sum(shape[axis] for shape in shapes)
-
-    # Xcode's Performance runner initializes static tensor concat through
-    # MPSGraph's GPU ConcatOpHandler, which aborts on common channel-concat
-    # image models. Padding each input into its final non-overlapping slot and
-    # adding those padded tensors avoids both native concat and bool masks.
-    zero = coreai.constant(0, dtype=tensor_type(vals[0]).element_type)
-    result: Value = coreai.broadcast_to(zero, np.array(out_shape, dtype=np.int32))
-    offset = 0
-    for val, shape in zip(vals, shapes, strict=True):
-        if shape[axis] == 0:
-            continue
-        padding = np.zeros(2 * len(out_shape), dtype=np.uint32)
-        padding[2 * axis] = offset
-        padding[2 * axis + 1] = out_shape[axis] - offset - shape[axis]
-        padded = coreai.pad(val, padding, zero)
-        result = coreai.broadcasting_add(result, padded)
-        offset += shape[axis]
+        if offset == 0:
+            result = padded
+        elif use_add:
+            result = coreai.broadcasting_add(result, padded)
+        else:
+            mask_shape = [1] * rank
+            mask_shape[axis] = size
+            mask = coreai.pad(coreai.broadcast_to(True, mask_shape), padding, False)
+            result = coreai.broadcasting_where(mask, padded, result)
+        offset += size
     return result
 
 
@@ -277,12 +261,6 @@ def replace_concat(
                 f"outside axis {axis}"
             )
 
-    elem_type = elem_types[0]
-    if isinstance(elem_type, IntegerType) and elem_type.width != 1:
-        compose = _static_concat_with_pad_add
-    else:
-        compose = _static_concat_with_pad_where
-
     # A single pad+where/pad+add chain over too many inputs becomes one fused
     # MPSGraph kernel whose argument table exceeds Metal's limit, aborting the
     # process at compile time ("Unable to get MPS kernel ndArrayIdentity ...
@@ -299,10 +277,10 @@ def replace_concat(
                 continue
             chunk_out = chunk_shapes[0].copy()
             chunk_out[axis] = sum(shape[axis] for shape in chunk_shapes)
-            next_vals.append(compose(chunk_vals, chunk_shapes, axis))
+            next_vals.append(_static_concat(chunk_vals, chunk_shapes, axis))
             next_shapes.append(chunk_out)
         vals, shapes = next_vals, next_shapes
-    return compose(vals, shapes, axis)
+    return _static_concat(vals, shapes, axis)
 
 
 # ---------------------------------------------------------------------------
@@ -564,11 +542,34 @@ def replace_expand(
     x, shape_v = operands(values_map, node, [0, 1])
     arr = _const_array(shape_v)
     in_shape = tuple(tensor_type(x).shape)
-    if arr is not None and all(d >= 0 for d in in_shape):
-        # coreai.broadcast_to requires non-1 target dims to match exactly, so
-        # resolve ONNX's bidirectional broadcast to the concrete output shape.
-        target = np.broadcast_shapes(in_shape, tuple(int(d) for d in arr.reshape(-1)))
-        return coreai.broadcast_to(x, np.array(target, dtype=np.uint32))
+    if arr is not None:
+        requested = tuple(int(d) for d in arr.reshape(-1))
+        if all(d >= 0 for d in in_shape):
+            target = np.broadcast_shapes(in_shape, requested)
+            if target == in_shape:
+                return x
+            return coreai.broadcast_to(x, np.array(target, dtype=np.uint32))
+
+        # A dynamic batch doesn't prevent expanding known singleton axes.
+        # Right-align the request and leave dimensions paired with 1 alone.
+        # As in coreai-torch, broadcasting just those axes preserves the other
+        # static dimensions for downstream ops such as Resize.
+        offset = len(in_shape) - len(requested)
+        if offset >= 0:
+            axes, sizes = [], []
+            for axis, size in enumerate(requested, offset):
+                if size == 1 or size == in_shape[axis]:
+                    continue
+                if in_shape[axis] != 1 or size <= 0:
+                    break  # Need runtime broadcast resolution.
+                axes.append(axis)
+                sizes.append(size)
+            else:
+                if not axes:
+                    return x
+                return coreai.broadcast_in_dims(
+                    x, np.array(sizes, dtype=np.uint32), np.array(axes, dtype=np.int32)
+                )
     # Dynamic input dims and/or runtime shape: resolve the bidirectional
     # broadcast at runtime (a 1 in `shape` keeps the input dim and `shape` may
     # have lower rank than the input — broadcast_to alone mishandles both).

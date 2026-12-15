@@ -5,6 +5,7 @@
 
 """Parity tests for shape & data-movement op lowerings (Task 7)."""
 
+import math
 import zlib
 
 import numpy as np
@@ -20,6 +21,7 @@ from .helpers import (
     COREAI_RUNTIME_MARKS,
     assert_parity,
     requires_coreai_runtime,
+    run_aimodel,
     single_op_model,
     skip_on_compute_unit,
 )
@@ -209,6 +211,22 @@ async def test_concat_4d_channel_axis():
     inputs = {"a": a, "b": b, "c": c}
     model = single_op_model("Concat", inputs, attrs={"axis": 1})
     await assert_parity(model, inputs)
+
+
+@pytest.mark.parametrize("axis", [0, 1, -1])
+async def test_concat_mask_broadcasts_over_other_dimensions(axis):
+    inputs = {}
+    for i, width in enumerate([1, 3, 2]):
+        shape = [2, 3, 4]
+        shape[axis] = width
+        values = np.arange(math.prod(shape), dtype=np.float32).reshape(shape) + i * 50
+        values.flat[0] = -0.0
+        inputs[f"x{i}"] = values
+    model = single_op_model("Concat", inputs, attrs={"axis": axis})
+    (out,) = await run_aimodel(model, inputs)
+    expected = np.concatenate(list(inputs.values()), axis=axis)
+    np.testing.assert_array_equal(out, expected)
+    np.testing.assert_array_equal(np.signbit(out), np.signbit(expected))
 
 
 async def test_concat_inputs_disagree_on_which_dims_are_static():
@@ -629,6 +647,44 @@ async def test_expand_dynamic_input_lower_rank_shape():
         ["out0"],
         initializers={"shape": np.array([3], dtype=np.int64)},
     )
+    await assert_parity(model, {"x": x})
+
+
+@pytest.mark.parametrize(
+    ("input_shape", "target", "expected_type"),
+    [
+        (["n", 1, 8], [1, 4, 8], "?x4x8"),
+        (["n", 1, 1], [4, 8], "?x4x8"),
+        (["n", 3], [1, 3], "?x3"),
+    ],
+)
+async def test_expand_dynamic_batch_preserves_static_dims(
+    input_shape, target, expected_type
+):
+    model = _manual_model(
+        [helper.make_node("Expand", ["x", "shape"], ["out0"])],
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, input_shape)],
+        ["out0"],
+        initializers={"shape": np.array(target, dtype=np.int64)},
+    )
+    ir = str(coreai_onnx.convert(model, optimize=False))
+    assert "coreai.broadcast_shapes" not in ir
+    assert "coreai.get_shape" not in ir
+    assert f"-> (tensor<{expected_type}xf32>" in ir
+    x = np.arange(2 * math.prod(input_shape[1:]), dtype=np.float32)
+    await assert_parity(model, {"x": x.reshape(2, *input_shape[1:])})
+
+
+@pytest.mark.parametrize("batch", [1, 4])
+async def test_expand_dynamic_axis_with_nonunit_target(batch):
+    # Only the runtime knows whether the leading dimension must expand.
+    model = _manual_model(
+        [helper.make_node("Expand", ["x", "shape"], ["out0"])],
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, ["n", 3])],
+        ["out0"],
+        initializers={"shape": np.array([4, 3], dtype=np.int64)},
+    )
+    x = np.arange(batch * 3, dtype=np.float32).reshape(batch, 3)
     await assert_parity(model, {"x": x})
 
 

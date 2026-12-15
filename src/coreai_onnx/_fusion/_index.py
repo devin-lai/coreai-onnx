@@ -10,9 +10,8 @@ from dataclasses import dataclass
 
 import numpy as np
 import onnx
-from onnx import numpy_helper
 
-from .._utils import iter_subgraph_inputs
+from .._utils import iter_subgraph_inputs, tensor_array
 
 _FLOAT_ELEM_TYPES = (onnx.TensorProto.FLOAT, onnx.TensorProto.FLOAT16)
 
@@ -53,9 +52,7 @@ def _graph_scalars(graph: onnx.GraphProto) -> dict[str, np.ndarray]:
     # Only size-1 initializers can be scale constants; skipping the rest
     # avoids materializing every weight tensor of a large model.
     return {
-        i.name: numpy_helper.to_array(i)
-        for i in graph.initializer
-        if math.prod(i.dims) == 1
+        i.name: tensor_array(i) for i in graph.initializer if math.prod(i.dims) == 1
     }
 
 

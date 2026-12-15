@@ -6,6 +6,27 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Preprocessing shares a lightweight graph between validation and shape
+  inference, skips passes with no matching nodes, and checks large weight
+  sizes without copying their payloads. Float16 repair also uses lightweight
+  shape inference after promoting weights.
+- Static `Concat` uses masks that vary only along the concatenation axis.
+  Batched `GatherND` generates batch coordinates from a range and a broadcast,
+  keeping large coordinate grids out of the saved model.
+- `Expand` preserves known dimensions when expanding constant singleton axes
+  alongside a dynamic batch. Nearest-neighbor `Resize` uses one slice when
+  the rounded source indices have positive constant strides.
+- Precision checks compare outputs in bounded chunks, reducing temporary
+  memory for large tensors. PSNR remains finite for nonzero subnormal errors
+  against a nonzero reference.
+
+### Fixed
+
+- Truncated tensor buffers discovered during conversion now produce an
+  `invalid_model_file` diagnostic naming the tensor.
+
 ## [1.2.1] - 2026-10-15
 
 ### Fixed

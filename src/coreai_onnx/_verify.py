@@ -178,6 +178,17 @@ _DEFAULT_RTOL = 1e-3
 _DEFAULT_ATOL = 1e-4
 _F16_RTOL = 1e-2
 _F16_ATOL = 1e-3
+_COMPARE_CHUNK_SIZE = 64 * 1024
+
+
+def _comparison_chunks(*arrays: np.ndarray) -> np.nditer:
+    # Bounded, paired views even for strided tensors. Flattening first can
+    # silently copy an entire non-contiguous output.
+    return np.nditer(
+        arrays,
+        flags=["external_loop", "buffered", "zerosize_ok"],
+        buffersize=_COMPARE_CHUNK_SIZE,
+    )
 
 
 def _compare(
@@ -191,69 +202,81 @@ def _compare(
     # Broadcasting is useful inside a model, but must never hide an output
     # shape error during verification (including scalar vs length-one).
     if expected.shape != got.shape:
+        n_expected_finite = sum(
+            int(np.count_nonzero(np.isfinite(chunk)))
+            for chunk in _comparison_chunks(expected)
+        )
         return OutputReport(
             name=name,
             max_abs_error=float("inf"),
             max_rel_error=float("inf"),
             psnr=float("-inf"),
             passed=False,
-            expected_nonfinite=int(np.count_nonzero(~np.isfinite(expected))),
+            expected_nonfinite=expected.size - n_expected_finite,
             elementwise_passed=False,
         )
     if rtol is None:
         rtol = _F16_RTOL if expected.dtype == np.float16 else _DEFAULT_RTOL
     if atol is None:
         atol = _F16_ATOL if expected.dtype == np.float16 else _DEFAULT_ATOL
-    e = np.asarray(expected, dtype=np.float64)
-    g = np.asarray(got, dtype=np.float64)
-    # A model may legitimately produce non-finite values on the random probe
-    # input (e.g. an unguarded 0/0). Those positions are compared by identity
-    # (allclose with equal_nan; +/-inf match by sign) and the error metrics
-    # describe only the region where both sides are finite, so one NaN does
-    # not poison every number in the report.
-    finite = np.isfinite(e) & np.isfinite(g)
-    expected_nonfinite = int(e.size - np.count_nonzero(np.isfinite(e)))
-    diff = np.zeros_like(e)
-    np.subtract(g, e, out=diff, where=finite)
-    abs_err = np.abs(diff)
-    max_abs = float(abs_err.max()) if abs_err.size else 0.0
-    denom = np.abs(np.where(finite, e, 0.0))
-    # Relative error reads 0.0 where expected == 0; max_abs_error covers those
-    # positions (pass/fail itself uses allclose, which handles zeros via atol).
-    rel = np.where(denom > 0, abs_err / np.where(denom > 0, denom, 1.0), 0.0)
-    max_rel = float(rel.max()) if rel.size else 0.0
-    n_finite = int(np.count_nonzero(finite))
-    # Scale before squaring: large/small float64 references otherwise turn a
-    # finite RMSE into infinity/zero and can falsely pass the PSNR threshold.
-    rmse = max_abs
-    if n_finite and 0.0 < max_abs < float("inf"):
-        rmse *= float(np.sqrt(np.sum((abs_err / max_abs) ** 2) / n_finite))
-    if rmse == 0.0:
+
+    is_float = expected.dtype.kind == "f"
+    elementwise = nonfinite_match = True
+    expected_nonfinite = n_finite = 0
+    max_abs = max_rel = peak = scaled_sse = 0.0
+    with np.errstate(over="ignore", under="ignore"):
+        for e, g in _comparison_chunks(expected, got):
+            finite = np.isfinite(e)
+            expected_nonfinite += e.size - int(np.count_nonzero(finite))
+            finite &= np.isfinite(g)
+            if not finite.all():
+                # NaNs and signed infinities must match even under min_psnr.
+                # Only finite pairs contribute to the error metrics.
+                if not np.array_equal(e[~finite], g[~finite], equal_nan=True):
+                    nonfinite_match = elementwise = False
+                e, g = e[finite], g[finite]
+                if not e.size:
+                    continue
+
+            # Compare in the original dtypes before promoting the metrics.
+            # In particular, adjacent int64 values may round to the same float.
+            if elementwise:
+                elementwise = (
+                    np.allclose(g, e, rtol=rtol, atol=atol)
+                    if is_float
+                    else np.array_equal(g, e)
+                )
+
+            n_finite += e.size
+            abs_err = np.abs(np.subtract(g, e, dtype=np.float64))
+            denom = np.abs(e, dtype=np.float64)
+            peak = max(peak, float(denom.max()))
+            # Relative error is zero where the reference is zero.
+            np.divide(abs_err, denom, out=denom, where=denom > 0)
+            max_rel = max(max_rel, float(denom.max()))
+
+            # Accumulate sum((error / max_abs)**2), rescaling earlier
+            # chunks whenever the maximum grows so squaring stays in range.
+            chunk_max = float(abs_err.max())
+            if chunk_max > max_abs:
+                scaled_sse *= (max_abs / chunk_max) ** 2
+                max_abs = chunk_max
+            if 0.0 < max_abs < float("inf"):
+                scaled_sse += float(np.sum((abs_err / max_abs) ** 2))
+
+    if max_abs == 0.0:
         psnr = float("inf")
+    elif peak == 0.0 or max_abs == float("inf"):
+        psnr = float("-inf")
     else:
-        peak = float(denom.max()) if denom.size else 0.0
-        # peak == 0 means an all-zero reference: SNR is undefined, and -inf
-        # signals "zero signal, nonzero noise" rather than a metric failure.
-        psnr = (
-            float(20 * (np.log10(peak) - np.log10(rmse))) if peak > 0 else float("-inf")
+        # Keep RMSE in log space so even subnormal errors cannot round to zero.
+        psnr = float(
+            20 * (np.log10(peak) - np.log10(max_abs))
+            - 10 * np.log10(scaled_sse / n_finite)
         )
-    if expected.dtype.kind == "f":
-        elementwise = bool(
-            np.allclose(got, expected, rtol=rtol, atol=atol, equal_nan=True)
-        )
-        passed = elementwise
-        if not passed and min_psnr is not None:
-            # PSNR-based acceptance for outputs whose magnitude spread makes
-            # elementwise tolerances unreasonably strict - but never for a
-            # non-finite mismatch, which is a real divergence.
-            nonfinite_match = bool(
-                np.array_equal(np.isfinite(e), np.isfinite(g))
-                and np.array_equal(e[~finite], g[~finite], equal_nan=True)
-            )
-            passed = nonfinite_match and psnr >= min_psnr
-    else:
-        elementwise = bool(np.array_equal(np.asarray(got), expected))
-        passed = elementwise
+    passed = elementwise or (
+        is_float and nonfinite_match and min_psnr is not None and psnr >= min_psnr
+    )
     return OutputReport(
         name=name,
         max_abs_error=max_abs,

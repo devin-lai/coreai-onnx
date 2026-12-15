@@ -16,6 +16,7 @@ import numpy as np
 import onnx
 from onnx import helper
 
+from .._utils import iter_graph_nodes
 from ._index import _graph_scalars, _graph_tensor_infos, _GraphIndex, _TensorInfo
 from ._rewrite import (
     _apply_matches,
@@ -336,6 +337,10 @@ def fuse_activations(model: onnx.ModelProto) -> onnx.ModelProto:
     If/Loop subgraphs so branch-wrapped exports get the same fused CoreAI
     primitives as top-level graphs.
     """
+    # Avoid building tensor, scalar and consumer indexes when there is no
+    # candidate, including in control-flow bodies.
+    if not any(n.op_type in _ACT_MATCHERS for n in iter_graph_nodes(model.graph)):
+        return model
     if _fuse_activation_graph(model.graph, {}, {}) and not any(
         oi.domain == "coreai_onnx" for oi in model.opset_import
     ):

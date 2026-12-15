@@ -231,6 +231,56 @@ def test_compare_nonfinite_metrics_do_not_raise_numpy_warnings():
     assert report.expected_nonfinite == 3
 
 
+@pytest.mark.parametrize("last", [-np.inf, np.inf, np.nan, 1.0])
+def test_compare_strided_chunks_share_one_psnr_and_nonfinite_check(monkeypatch, last):
+    import coreai_onnx._verify as verify
+
+    monkeypatch.setattr(verify, "_COMPARE_CHUNK_SIZE", 3)
+    expected = np.array([[1000, 0, np.inf], [np.nan, 1, 0], [-np.inf, 3, 0]])
+    got = np.empty((3, 6))[:, ::2]
+    got[:] = [[999, 0, np.inf], [np.nan, 3, 0], [last, 3, 3]]
+    expected.flags.writeable = got.flags.writeable = False
+
+    report = verify._compare("y", expected, got, 0.0, 0.0, min_psnr=55.0)
+    assert report.expected_nonfinite == 3
+    assert isinstance(report.expected_nonfinite, int)
+    assert report.max_abs_error == 3.0
+    assert report.max_rel_error == 2.0  # zero references only affect absolute error
+    assert report.psnr == pytest.approx(20 * math.log10(1000 / math.sqrt(14 / 6)))
+    assert not report.elementwise_passed
+    assert report.passed is (last == -np.inf)
+
+
+def test_compare_subnormal_error_does_not_round_rmse_to_zero():
+    from coreai_onnx._verify import _compare
+
+    expected = np.zeros(9)
+    expected[0] = np.finfo(np.float64).smallest_subnormal
+    report = _compare("y", expected, np.zeros_like(expected), 0.0, 0.0, 10.0)
+    assert report.psnr == pytest.approx(10 * math.log10(9))
+    assert not report.passed
+
+
+def test_compare_int64_scalar_is_exact_even_beyond_float64_precision():
+    from coreai_onnx._verify import _compare
+
+    expected = np.array(2**62, dtype=np.int64)
+    got = np.array(2**62 + 1, dtype=np.int64)
+    report = _compare("y", expected, got, None, None, min_psnr=0.0)
+    assert not report.passed
+    assert not report.elementwise_passed
+
+
+def test_compare_empty_output():
+    from coreai_onnx._verify import _compare
+
+    expected = np.empty((2, 0, 3), dtype=np.float32)
+    report = _compare("y", expected, expected.copy(), None, None)
+    assert report.passed
+    assert report.max_abs_error == report.max_rel_error == 0.0
+    assert report.psnr == math.inf
+
+
 @pytest.mark.parametrize("magnitude", [1e-200, 1e200])
 def test_compare_psnr_does_not_underflow_or_overflow(magnitude):
     from coreai_onnx._verify import _compare

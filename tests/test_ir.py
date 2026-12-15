@@ -72,7 +72,11 @@ def test_static_float_concat_avoids_native_concat_and_preserves_signed_zero():
     assert "coreai.slice_update" not in text
     assert "coreai.pad" in text
     assert "broadcasting_add" not in text
-    assert "broadcasting_where" in text
+    # The first padded input seeds the output. Subsequent selections need
+    # only one bit per channel, regardless of the batch and spatial sizes.
+    assert text.count("broadcasting_where") == 2
+    assert "tensor<1x6x1x1xi1>" in text
+    assert "tensor<1x6x4x4xi1>" not in text
 
 
 def test_static_integer_concat_uses_pad_add_barrier():
@@ -86,8 +90,51 @@ def test_static_integer_concat_uses_pad_add_barrier():
     assert "coreai.concat" not in text
     assert "coreai.slice_update" not in text
     assert "coreai.pad" in text
-    assert "broadcasting_add" in text
+    assert text.count("broadcasting_add") == 2
     assert "broadcasting_where" not in text
+
+
+@pytest.mark.parametrize("widths", [(0, 3, 0), (0, 0, 0)])
+def test_static_concat_of_at_most_one_nonempty_input_is_identity(widths):
+    inputs = {
+        f"x{i}": np.empty((2, width), np.float32) for i, width in enumerate(widths)
+    }
+    model = single_op_model("Concat", inputs, attrs={"axis": -1})
+    text = str(coreai_onnx.convert(model, optimize=False))
+    assert "coreai.pad" not in text
+    assert "broadcasting_where" not in text
+    assert f"tensor<2x{sum(widths)}xf32>" in text
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+def test_batched_gather_nd_does_not_embed_a_dense_coordinate_grid(optimize):
+    model = single_op_model(
+        "GatherND",
+        {
+            "x": np.empty((4, 8, 2), dtype=np.float32),
+            "indices": np.empty((4, 32768, 1), dtype=np.int64),
+        },
+        attrs={"batch_dims": 1},
+    )
+    text = str(coreai_onnx.convert(model, optimize=optimize))
+    assert "coreai.gather_nd" in text
+    assert len(text) < 10_000
+
+
+def test_nearest_downsample_uses_one_slice_for_regular_indices():
+    model = single_op_model(
+        "Resize",
+        {"x": np.empty((2, 3, 8, 12), np.float32)},
+        attrs={"mode": "nearest", "nearest_mode": "round_prefer_ceil"},
+        initializers={
+            "roi": np.array([], np.float32),
+            "scales": np.array([1, 1, 0.5, 0.25], np.float32),
+        },
+    )
+    text = str(coreai_onnx.convert(model, optimize=False))
+    assert text.count("coreai.slice ") == 1
+    assert "coreai.gather_nd" not in text
+    assert "coreai.transpose" not in text
 
 
 def test_linear_resize_avoids_native_interpolate():
