@@ -148,13 +148,11 @@ def replace_gather_nd(
     n = math.prod(batch)
     x2 = coreai.reshape(x, [n, *tail])
     idx2 = coreai.reshape(idx, [n, *mid, d])
-    coord = np.ascontiguousarray(
-        np.broadcast_to(
-            np.arange(n, dtype=np.int32).reshape([n] + [1] * (len(mid) + 1)),
-            [n, *mid, 1],
-        )
-    )
-    full_idx = coreai.concat(len(mid) + 1, [coreai.constant(coord), idx2])
+    # Generate one coordinate per batch. The fold guard keeps large index
+    # grids as broadcasts instead of embedding a dense copy in every asset.
+    batch_ids = coreai.reshape(coreai.range_(0, n, 1), [n] + [1] * (len(mid) + 1))
+    coord = coreai.broadcast_to(batch_ids, [n, *mid, 1])
+    full_idx = coreai.concat(len(mid) + 1, [coord, idx2])
     g = coreai.gather_nd(input=x2, indices=full_idx)
     return coreai.reshape(g, [*batch, *mid, *tail[d:]])
 

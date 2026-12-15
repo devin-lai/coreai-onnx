@@ -17,7 +17,6 @@ from typing import Any, Self, cast
 import onnx
 from coreai.authoring import AIProgram
 from coreai.authoring import Context as _CoreAIAuthoringContext
-from onnx import numpy_helper
 
 from ._fusion import fuse_activations, fuse_attention
 from ._ir import (
@@ -34,7 +33,7 @@ from ._ir import coreai_dialect as coreai
 from ._lowerings import _onnx_to_core_resolver
 from ._passes import preprocess
 from ._type_mapping import narrow_array, tensor_type_from_value_info
-from ._utils import iter_graph_nodes, op_key
+from ._utils import iter_graph_nodes, op_key, tensor_array
 from .errors import ConversionError, UnsupportedOpError
 
 _RESERVED_DOMAINS = ("ai.onnx", "coreai")
@@ -304,7 +303,7 @@ class OnnxConverter:
         for init in graph.initializer:
             try:
                 arr = narrow_array(
-                    numpy_helper.to_array(init),
+                    tensor_array(init),
                     context=f"initializer '{init.name}'",
                 )
             except OverflowError as exc:

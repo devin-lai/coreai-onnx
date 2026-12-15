@@ -5,15 +5,16 @@
 
 """Model-level passes: lite copies, shape inference, opset normalization."""
 
+import math
 import warnings
 from collections.abc import Iterator
 
 import numpy as np
 import onnx
 from google.protobuf.message import Message
-from onnx import helper, numpy_helper, shape_inference, version_converter
+from onnx import TensorProto, helper, numpy_helper, shape_inference, version_converter
 
-from .._utils import iter_graph_nodes, iter_node_subgraphs
+from .._utils import iter_graph_nodes, iter_node_subgraphs, tensor_array
 
 BASELINE_OPSET = 17  # lowerings target opset semantics in the 17-22 window
 MAX_KNOWN_OPSET = 22
@@ -23,6 +24,53 @@ MAX_KNOWN_OPSET = 22
 # inline: shape inference reads constant values of shape-bearing inputs
 # (Reshape/Slice/...), which are always tiny.
 _LITE_PAYLOAD_LIMIT = 1 << 16  # 64 KiB
+
+
+def _raw_data_exceeds(t: TensorProto, limit: int) -> bool:
+    """Check a raw tensor's expected encoding without copying its payload.
+
+    upb copies the entire buffer even for len(t.raw_data) or t.ByteSize().
+    Leave unusual or unknown encodings to the caller's exact size check.
+    """
+    if (
+        t.data_type == TensorProto.STRING
+        or t.data_location == TensorProto.EXTERNAL
+        or t.HasField("segment")
+        or any(d < 0 for d in t.dims)
+    ):
+        return False
+    count = math.prod(t.dims)
+    # Sub-byte types occupy a full byte in NumPy but are packed in raw_data.
+    if t.data_type in (TensorProto.INT4, TensorProto.UINT4, TensorProto.FLOAT4E2M1):
+        return count > 2 * limit
+    if t.data_type in (TensorProto.INT2, TensorProto.UINT2):
+        return count > 4 * limit
+    try:
+        return count * helper.tensor_dtype_to_np_dtype(t.data_type).itemsize > limit
+    except KeyError:
+        return False
+
+
+def _large_initializer(t: TensorProto) -> bool:
+    limit = _LITE_PAYLOAD_LIMIT
+    raw = t.HasField("raw_data")
+    if not raw or _raw_data_exceeds(t, limit):
+        # Count typed fields without decoding values. Varints and
+        # length-prefixed strings each take at least one byte.
+        typed_min = (
+            len(t.float_data) * 4
+            + len(t.double_data) * 8
+            + len(t.int32_data)
+            + len(t.int64_data)
+            + len(t.uint64_data)
+            + len(t.string_data)
+        )
+        # Mixed raw and typed fields are invalid. Keep small malformed
+        # tensors visible to the checker even if their declared shape is huge.
+        if typed_min > limit or (raw and not typed_min):
+            return True
+    # Include proto overhead and variable-width encodings at the boundary.
+    return t.ByteSize() > limit
 
 
 def _copy_fields(dst: Message, src: Message, skip: str) -> None:
@@ -48,14 +96,15 @@ def _lite_copy(model: onnx.ModelProto) -> onnx.ModelProto:
     payloads consequently escape checker validation — an acceptable trade for
     being able to process big models at all.)
     """
-    if all(i.ByteSize() <= _LITE_PAYLOAD_LIMIT for i in model.graph.initializer):
+    large = [_large_initializer(i) for i in model.graph.initializer]
+    if not any(large):
         return model
     lite = onnx.ModelProto()
     _copy_fields(lite, model, skip="graph")
     _copy_fields(lite.graph, model.graph, skip="initializer")
     input_names = {vi.name for vi in model.graph.input}
-    for init in model.graph.initializer:
-        if init.ByteSize() <= _LITE_PAYLOAD_LIMIT:
+    for init, oversized in zip(model.graph.initializer, large, strict=True):
+        if not oversized:
             lite.graph.initializer.add().CopyFrom(init)
         elif init.name not in input_names:
             lite.graph.input.append(
@@ -66,14 +115,19 @@ def _lite_copy(model: onnx.ModelProto) -> onnx.ModelProto:
     return lite
 
 
-def _infer_shapes_lite(model: onnx.ModelProto) -> onnx.ModelProto:
-    """shape_inference.infer_shapes via _lite_copy, merging annotations back.
+def _infer_shapes_lite(
+    model: onnx.ModelProto, *, check: bool = False
+) -> onnx.ModelProto:
+    """Optionally check and infer shapes on one lite copy, merging annotations back.
 
     Nodes are taken from the inferred copy because inference also annotates
     If/Loop subgraph value_info; inputs and initializers are untouched by
     inference, so the originals (with weight payloads) stay in place.
     """
-    inferred = shape_inference.infer_shapes(_lite_copy(model))
+    lite = _lite_copy(model)
+    if check:
+        onnx.checker.check_model(lite)
+    inferred = shape_inference.infer_shapes(lite)
     g, ig = model.graph, inferred.graph
     for field in ("node", "value_info", "output"):
         del getattr(g, field)[:]
@@ -154,7 +208,7 @@ def _upgrade_deprecated_group_norm(model: onnx.ModelProto) -> onnx.ModelProto:
     model = version_converter.convert_version(model, 21)
     inits = {i.name: i for i in model.graph.initializer}
     for name, c in expand.items():
-        arr = numpy_helper.to_array(inits[name])
+        arr = tensor_array(inits[name])
         inits[name].CopyFrom(
             numpy_helper.from_array(np.repeat(arr, c // arr.shape[0]), name)
         )

@@ -22,7 +22,7 @@ from .._ir import (
 )
 from .._ir import coreai_dialect as coreai
 from .._utils import attrs, normalize_axis, operand, operands
-from ._common import _const_array, _require_const
+from ._common import _INT32_MAX, _const_array, _require_const
 from ._indexing import _take
 
 # ---------------------------------------------------------------------------
@@ -326,6 +326,16 @@ def _nearest_indices(
     return np.clip(idx, 0, in_len - 1).astype(np.int32)
 
 
+def _sampling_stride(indices: np.ndarray) -> int | None:
+    """Positive slice stride if the rounded indices form an arithmetic sequence."""
+    if indices.size < 2:
+        return 1 if indices.size else None
+    step = int(indices[1]) - int(indices[0])
+    if step > 0 and np.all(np.diff(indices) == step):
+        return step
+    return None
+
+
 def _linear_axis_interp(
     x: Value, out_len: int, in_len: int, scale: float, coord_mode: str, axis: int
 ) -> Value:
@@ -336,6 +346,8 @@ def _linear_axis_interp(
     coordinates replicate the edge), lo is its integer part and hi the next
     index, clamped to the last one.
     """
+    if scale == 1.0 and out_len == in_len:
+        return x
     c = np.clip(_resize_coords(out_len, in_len, scale, coord_mode), 0, in_len - 1)
     lo = np.floor(c).astype(np.int32)
     hi = np.minimum(lo + 1, in_len - 1)
@@ -471,8 +483,22 @@ def replace_resize(
         nearest_mode = node_attrs.get("nearest_mode", "round_prefer_floor")
         idx_h = _nearest_indices(out_h, in_h, scale_h, coord_mode, nearest_mode)
         idx_w = _nearest_indices(out_w, in_w, scale_w, coord_mode, nearest_mode)
-        result = _take(x, coreai.constant(idx_h), 2)
-        return _take(result, coreai.constant(idx_w), 3)
+        # Match the actual samples, not just the scales. Coordinate modes,
+        # ties and clipping can all change the first pixel or the stride.
+        if out_h <= in_h and out_w <= in_w:
+            sh, sw = _sampling_stride(idx_h), _sampling_stride(idx_w)
+            if sh is not None and sw is not None:
+                return coreai.slice_(
+                    x,
+                    [0, 0, int(idx_h[0]), int(idx_w[0])],
+                    [_INT32_MAX, _INT32_MAX, int(idx_h[-1]) + 1, int(idx_w[-1]) + 1],
+                    [1, 1, sh, sw],
+                )
+        if scale_h != 1.0 or out_h != in_h:
+            x = _take(x, coreai.constant(idx_h), 2)
+        if scale_w != 1.0 or out_w != in_w:
+            x = _take(x, coreai.constant(idx_w), 3)
+        return x
 
     # Linear mode is decomposed into exact compile-time gather+lerp along H
     # then W instead of coreai.interpolate: the native resample kernel the

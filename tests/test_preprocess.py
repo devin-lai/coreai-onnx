@@ -5,6 +5,7 @@
 
 import warnings
 from contextlib import suppress
+from unittest.mock import patch
 
 import numpy as np
 import onnx
@@ -613,6 +614,51 @@ def test_fold_constants_skips_giant_inputs():
     assert [n.op_type for n in m.graph.node] == ["Cast", "MatMul"]
 
 
+@pytest.mark.parametrize(
+    ("dtype", "per_byte"),
+    [(TensorProto.UINT2, 4), (TensorProto.INT4, 2), (TensorProto.FLOAT4E2M1, 2)],
+)
+def test_fold_input_limit_respects_packed_storage(monkeypatch, dtype, per_byte):
+    from coreai_onnx._passes import _fold
+
+    monkeypatch.setattr(_fold, "_FOLD_SIZE_LIMIT", 16)
+    # Packed raw values at the limit fit. One more element needs another
+    # byte, and typed fields use the full NumPy itemsize for the same shape.
+    for raw, count, should_fold in [
+        (True, 16 * per_byte, True),
+        (True, 16 * per_byte + 1, False),
+        (False, 16 * per_byte, False),
+    ]:
+        weight = helper.make_tensor(
+            "w", dtype, [count], np.zeros(count, dtype=np.uint8), raw=raw
+        )
+        model = _model(
+            [helper.make_node("Shape", ["w"], ["y"])],
+            [],
+            [helper.make_tensor_value_info("y", TensorProto.INT64, [1])],
+            initializers=[weight],
+        )
+        fold_constants(model)
+        assert (not model.graph.node) == should_fold
+
+
+def test_fold_rejects_oversized_raw_data_with_understated_dims(monkeypatch):
+    from coreai_onnx._passes import _fold
+
+    monkeypatch.setattr(_fold, "_FOLD_SIZE_LIMIT", 16)
+    weight = TensorProto(
+        name="w", data_type=TensorProto.FLOAT, dims=[1], raw_data=bytes(32)
+    )
+    model = _model(
+        [helper.make_node("Cast", ["w"], ["y"], to=TensorProto.FLOAT16)],
+        [],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1])],
+        initializers=[weight],
+    )
+    fold_constants(model)
+    assert [n.op_type for n in model.graph.node] == ["Cast"]
+
+
 def test_fold_constants_emits_folded_graph_output():
     m = _model(
         [helper.make_node("Add", ["c1", "c2"], ["y"])],
@@ -992,6 +1038,107 @@ async def test_parity_group_normalization_opset18():
 # ---------------------------------------------------------------------------
 # >2 GiB models — check_model/infer_shapes must not serialize weight payloads
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("raw", [True, False])
+def test_preprocess_shares_lite_copy_without_reading_weights(monkeypatch, raw):
+    from coreai_onnx._passes import _fold
+    from coreai_onnx._passes import _model as passes_model
+
+    monkeypatch.setattr(_fold, "_FOLD_SIZE_LIMIT", 1024)
+    monkeypatch.setattr(passes_model, "_LITE_PAYLOAD_LIMIT", 1024)
+    weight = helper.make_tensor(
+        "w", TensorProto.FLOAT, [32, 32], np.zeros(1024, dtype=np.float32), raw=raw
+    )
+    model = _model(
+        [
+            helper.make_node("Cast", ["w"], ["w16"], to=TensorProto.FLOAT16),
+            helper.make_node("MatMul", ["x", "w16"], ["mm"]),
+            helper.make_node("Reshape", ["mm", "shape"], ["y"]),
+        ],
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, 32])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [None, None])],
+        initializers=[
+            weight,
+            numpy_helper.from_array(np.array([2, 16], np.int64), "shape"),
+        ],
+    )
+    get_attr = TensorProto.__getattribute__
+
+    def guard_payload(t, name):
+        if name in ("raw_data", "ByteSize") and t.name == "w":
+            pytest.fail(f"large weight accessed through {name}")
+        return get_attr(t, name)
+
+    monkeypatch.setattr(TensorProto, "__getattribute__", guard_payload)
+    with (
+        patch.object(
+            onnx.checker, "check_model", wraps=onnx.checker.check_model
+        ) as check,
+        patch.object(
+            onnx.shape_inference,
+            "infer_shapes",
+            wraps=onnx.shape_inference.infer_shapes,
+        ) as infer,
+    ):
+        model = preprocess(model)
+
+    check.assert_called_once()
+    infer.assert_called_once()
+    lite = check.call_args.args[0]
+    assert lite is infer.call_args.args[0]
+    assert [i.name for i in lite.graph.initializer] == ["shape"]
+    assert [vi.name for vi in lite.graph.input] == ["x", "w"]
+    assert [vi.name for vi in model.graph.input] == ["x"]
+    assert model.graph.initializer[0] == weight
+    assert [d.dim_value for d in model.graph.output[0].type.tensor_type.shape.dim] == [
+        2,
+        16,
+    ]
+
+
+def test_lite_copy_uses_exact_size_for_ambiguous_encodings(monkeypatch):
+    from coreai_onnx._passes import _model as passes_model
+
+    monkeypatch.setattr(passes_model, "_LITE_PAYLOAD_LIMIT", 64)
+    weights = [
+        TensorProto(name="unknown", data_type=999, dims=[1000], raw_data=b"x"),
+        TensorProto(
+            name="negative", data_type=TensorProto.FLOAT, dims=[-10, -10], raw_data=b"x"
+        ),
+        TensorProto(
+            name="segment", data_type=TensorProto.FLOAT, dims=[1000], raw_data=bytes(4)
+        ),
+        TensorProto(
+            name="external",
+            data_type=TensorProto.FLOAT,
+            dims=[1000],
+            raw_data=bytes(4),
+            data_location=TensorProto.EXTERNAL,
+        ),
+        TensorProto(
+            name="mixed",
+            data_type=TensorProto.FLOAT,
+            dims=[1000],
+            raw_data=bytes(4),
+            float_data=[1],
+        ),
+        TensorProto(
+            name="packed", data_type=TensorProto.INT4, dims=[80], raw_data=bytes(40)
+        ),
+        TensorProto(
+            name="overhead", data_type=TensorProto.FLOAT, dims=[16], raw_data=bytes(64)
+        ),
+        TensorProto(
+            name="varint", data_type=TensorProto.INT64, dims=[8], int64_data=[-1] * 8
+        ),
+    ]
+    weights[2].segment.end = 1
+    lite = passes_model._lite_copy(_model([], [], [], initializers=weights))
+    assert [t.name for t in lite.graph.initializer] == [
+        w.name for w in weights if w.ByteSize() <= 64
+    ]
+    assert [vi.name for vi in lite.graph.input] == ["overhead", "varint"]
 
 
 @pytest.mark.slow

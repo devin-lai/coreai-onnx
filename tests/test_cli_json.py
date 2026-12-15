@@ -160,6 +160,24 @@ def test_convert_json_corrupt_model_is_invalid_model_file(tmp_path, capsys):
     assert env["error"]["code"] == "invalid_model_file"
 
 
+def test_convert_json_truncated_large_weight_is_invalid_model_file(tmp_path, capsys):
+    # The lightweight checker sees a typed input for a large declared weight.
+    # If the actual bytes are missing, decoding must still give a JSON error.
+    x = np.zeros(32768, dtype=np.float32)
+    model = single_op_model("Add", {"x": x}, initializers={"weight": x})
+    model.graph.initializer[0].raw_data = b""
+    path = tmp_path / "truncated.onnx"
+    onnx.save(model, path)
+    output = tmp_path / "out.aimodel"
+    rc, env = _run_json(
+        ["convert", str(path), "-o", str(output), "--no-validate", "--json"], capsys
+    )
+    assert rc == 1
+    assert env["error"]["code"] == "invalid_model_file"
+    assert "weight" in env["error"]["message"]
+    assert not output.exists()
+
+
 def test_convert_human_ort_note_gating(tmp_path, capsys, monkeypatch):
     """Human-mode ORT note must NOT appear for io_error (missing file), but
     MUST appear for unsupported-ops (model loaded, conversion failed)."""

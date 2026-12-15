@@ -560,6 +560,25 @@ async def test_resize_nearest_downscale():
     await assert_parity(model, {"x": x}, rtol=1e-3, atol=1e-3)
 
 
+@pytest.mark.parametrize(
+    ("scales", "nearest_mode"),
+    [
+        ([1, 1, 0.5, 0.25], "round_prefer_ceil"),  # offsets 1 and 2
+        ([1, 1, 0.125, 1.0], "round_prefer_floor"),  # single row
+        ([1, 1, 0.625, 0.5], "floor"),  # irregular row indices
+    ],
+)
+async def test_resize_nearest_subsampling(scales, nearest_mode):
+    x = np.arange(2 * 3 * 8 * 12, dtype=np.float32).reshape(2, 3, 8, 12)
+    model = _resize_model(
+        x.shape,
+        {"mode": "nearest", "nearest_mode": nearest_mode},
+        scales=scales,
+        input_shape=["batch", 3, 8, 12],
+    )
+    await assert_parity(model, {"x": x}, rtol=0, atol=0)
+
+
 def _resize_model(x_shape, attrs, *, scales=None, sizes=None, input_shape=None):
     inputs = ["x", "", "scales"] if scales is not None else ["x", "", "", "sizes"]
     initializers = (

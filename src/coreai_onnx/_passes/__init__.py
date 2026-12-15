@@ -13,7 +13,7 @@ import onnx
 
 from ._cleanup import eliminate_dead_nodes, prune_dead_initializers, remove_identity
 from ._fold import fold_constants
-from ._model import BASELINE_OPSET, _infer_shapes_lite, _lite_copy, normalize_opset
+from ._model import BASELINE_OPSET, _infer_shapes_lite, normalize_opset
 
 __all__ = [
     "BASELINE_OPSET",
@@ -30,8 +30,7 @@ def preprocess(model: onnx.ModelProto) -> onnx.ModelProto:
     # normalize_opset runs before the checker: deprecated GroupNormalization
     # (opset 18-20) must be upgraded before check_model rejects it.
     model = normalize_opset(model)
-    onnx.checker.check_model(_lite_copy(model))
-    model = _infer_shapes_lite(model)
+    model = _infer_shapes_lite(model, check=True)
     model = remove_identity(model)
     model = fold_constants(model)
     model = eliminate_dead_nodes(model)

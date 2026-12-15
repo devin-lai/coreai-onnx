@@ -344,6 +344,18 @@ async def test_gather_nd_batch_dims1():
     await assert_parity(model, {"x": x})
 
 
+@pytest.mark.parametrize("count", [3, 12000])
+async def test_gather_nd_multiple_batch_dims_with_runtime_indices(count):
+    # Six batches. The larger case exceeds the compiler's expansion limit,
+    # so the coordinate broadcast runs as part of inference.
+    rng = np.random.default_rng(_seed("gather-nd-batch2"))
+    x = np.arange(2 * 3 * 5 * 4, dtype=np.float32).reshape(2, 3, 5, 4)
+    indices = rng.integers(-5, 5, size=(2, 3, count, 1), dtype=np.int64)
+    inputs = {"x": x, "indices": indices}
+    model = single_op_model("GatherND", inputs, attrs={"batch_dims": 2})
+    await assert_parity(model, inputs, rtol=0, atol=0)
+
+
 async def test_gather_nd_runtime_indices():
     rng = np.random.default_rng(_seed("gather-nd-runtime"))
     x = rng.random((3, 4)).astype(np.float32)

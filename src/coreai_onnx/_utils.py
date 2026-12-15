@@ -8,6 +8,7 @@
 from collections.abc import Callable, Iterator
 from typing import Any
 
+import numpy as np
 import onnx
 from onnx import numpy_helper
 
@@ -20,6 +21,20 @@ def op_key(node: onnx.NodeProto) -> str:
     if node.domain in ("", "ai.onnx"):
         return node.op_type
     return f"{node.domain}::{node.op_type}"
+
+
+def tensor_array(tensor: onnx.TensorProto) -> np.ndarray:
+    """Report malformed tensor data through the same contract as the checker.
+
+    The lightweight graph omits large initializer payloads. A truncated
+    buffer may only become apparent when a pass or lowering decodes it.
+    """
+    try:
+        return numpy_helper.to_array(tensor)
+    except ValueError as exc:
+        raise onnx.checker.ValidationError(
+            f"Cannot decode ONNX tensor '{tensor.name}': {exc}"
+        ) from exc
 
 
 def iter_graph_nodes(graph: onnx.GraphProto) -> Iterator[onnx.NodeProto]:
@@ -45,7 +60,7 @@ def attrs(node: onnx.NodeProto) -> dict[str, Any]:
         if isinstance(v, bytes):
             v = v.decode("utf-8")
         elif isinstance(v, onnx.TensorProto):
-            v = narrow_array(numpy_helper.to_array(v), context=f"attr '{a.name}'")
+            v = narrow_array(tensor_array(v), context=f"attr '{a.name}'")
         elif isinstance(v, list) and v and isinstance(v[0], bytes):
             v = [b.decode("utf-8") for b in v]
         out[a.name] = v

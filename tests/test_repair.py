@@ -5,6 +5,8 @@
 
 """Tests for automatic conversion repairs."""
 
+from unittest.mock import patch
+
 import numpy as np
 import onnx
 
@@ -50,6 +52,24 @@ def test_apply_repairs_promotes_every_float16_to_float32():
     assert len(records) == 1
     assert records[0].name == "promote_float16_to_float32"
     assert records[0].details == {"inputs": ["x"]}
+
+
+def test_promotion_infers_shapes_without_serializing_large_float32_weights():
+    weight = np.ones((128, 256), dtype=np.float16)
+    model = single_op_model(
+        "MatMul", {"x": np.empty((3, 128), np.float16)}, initializers={"w": weight}
+    )
+    model.graph.output[0].type.tensor_type.ClearField("shape")
+    with patch.object(
+        onnx.shape_inference, "infer_shapes", wraps=onnx.shape_inference.infer_shapes
+    ) as infer:
+        repaired, _ = apply_repairs(model)
+    assert not infer.call_args.args[0].graph.initializer
+    assert [vi.name for vi in repaired.graph.input] == ["x"]
+    assert repaired.graph.initializer[0].data_type == F32
+    output = repaired.graph.output[0].type.tensor_type
+    assert [d.dim_value for d in output.shape.dim] == [3, 256]
+    onnx.checker.check_model(repaired)
 
 
 def test_apply_repairs_promotes_internal_float16_without_float16_inputs():

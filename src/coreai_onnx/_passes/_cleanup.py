@@ -63,6 +63,8 @@ def _rewrite_subgraph_inputs(node: onnx.NodeProto, rename: dict[str, str]) -> No
 
 
 def _remove_identity_graph(g: onnx.GraphProto) -> None:
+    if not any(node.op_type == "Identity" for node in g.node):
+        return
     output_names = {o.name for o in g.output}
     scopes = _subgraph_scopes(g)
     rename: dict[str, str] = {}
@@ -83,6 +85,8 @@ def _remove_identity_graph(g: onnx.GraphProto) -> None:
                 rename[node.output[0]] = source
                 continue
         kept.append(node)
+    if not rename:
+        return
     for node in kept:
         for i, name in enumerate(node.input):
             if name in rename:
@@ -107,8 +111,9 @@ def _eliminate_dead_nodes_graph(g: onnx.GraphProto) -> None:
             needed.update(node.input)
             # C3: subgraphs capture outer values by name — scan recursively
             needed.update(iter_subgraph_inputs(node))
-    del g.node[:]
-    g.node.extend(reversed(kept_rev))
+    if len(kept_rev) != len(g.node):
+        del g.node[:]
+        g.node.extend(reversed(kept_rev))
 
 
 def eliminate_dead_nodes(model: onnx.ModelProto) -> onnx.ModelProto:

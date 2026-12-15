@@ -8,13 +8,15 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 
 import numpy as np
 import onnx
 from onnx import numpy_helper
 
-from .._utils import apply_graphs_topdown
+from .._passes._model import _infer_shapes_lite
+from .._utils import apply_graphs_topdown, tensor_array
 
 _F16 = onnx.TensorProto.FLOAT16
 _F32 = onnx.TensorProto.FLOAT
@@ -71,7 +73,7 @@ def _has_float16(model: onnx.ModelProto) -> bool:
 
 def _promote_float16_tensor(tensor: onnx.TensorProto) -> None:
     if tensor.data_type == _F16:
-        arr = numpy_helper.to_array(tensor).astype(np.float32)
+        arr = tensor_array(tensor).astype(np.float32)
         name = tensor.name
         tensor.CopyFrom(numpy_helper.from_array(arr, name))
 
@@ -97,11 +99,10 @@ def _promote_graph_float16(graph: onnx.GraphProto) -> None:
 def _promote_float16(model: onnx.ModelProto) -> None:
     """Rewrite float16 declarations to float32 throughout the model."""
     apply_graphs_topdown(model.graph, _promote_graph_float16)
-    try:
-        inferred = onnx.shape_inference.infer_shapes(model, strict_mode=False)
-    except Exception:
-        return
-    model.CopyFrom(inferred)
+    # Refresh annotations when possible without serializing or copying the
+    # newly widened weights. Preprocessing checks the repaired model later.
+    with suppress(Exception):
+        _infer_shapes_lite(model)
 
 
 PROMOTE_FLOAT16 = RepairStrategy(
