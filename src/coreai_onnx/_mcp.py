@@ -31,7 +31,7 @@ _INSTRUCTIONS = (
     "status and error.code (stable, append-only); see AGENTS.md in the "
     "coreai-onnx repository for the full playbook. Start with inspect_model "
     "to check op coverage, then convert_model; a precision_check_failed "
-    "error still means the .aimodel was written."
+    "error still means the output was written."
 )
 
 
@@ -103,8 +103,24 @@ def _build_server():
         compute_unit: str | None = None,
         seed: int = 0,
         entrypoint: str = "main",
+        aot: bool = False,
+        platform: str | None = None,
+        architectures: list[str] | None = None,
+        min_deployment_version: str | None = None,
+        preferred_compute: str | None = None,
     ) -> dict[str, Any]:
-        """Convert an ONNX model to a Core AI .aimodel bundle.
+        """Convert ONNX to a portable .aimodel or compiled .aimodelc assets.
+
+        With aot=True, output_path is a dedicated distribution directory.
+        Xcode's Metal Toolchain compiles every architecture for iOS (also
+        iPadOS), macOS and visionOS by default. Select platform or pass
+        architectures (e.g. ["h16p", "h17p", "h18p", "h19p"], default iOS).
+        An output_path ending in .aimodelc requests a single bundle, defaulting
+        to this Mac. min_deployment_version defaults to "27.0". preferred_compute
+        is "none", "gpu" or "neural-engine". Omit it to allow a GPU-preferred
+        retry after a compiler crash. result.aot.assets lists the builds.
+        Conversion checks the portable source only. To test a native bundle
+        on a matching Mac call verify_model with that .aimodelc.
 
         Validates the model on ONNX Runtime first (validate=True), converts,
         optimizes (optimize=True), saves to output_path, then compares the
@@ -114,9 +130,9 @@ def _build_server():
         float16 programs are promoted to float32) before conversion, and the
         applied fixes are listed in result.repairs; the precision check is the
         safety net that rejects any rewrite that would change results. On
-        error.code "precision_check_failed" the .aimodel WAS written — inspect
+        error.code "precision_check_failed" the output WAS written — inspect
         result.precision instead of treating it as fatal; on
-        "precision_check_error" the .aimodel was also written and the
+        "precision_check_error" the output was also written and the
         conversion is unaffected, but the check could not complete
         (result.precision is null — see error.message). This includes the
         native runtime aborting while executing the program on the selected
@@ -139,6 +155,11 @@ def _build_server():
         ns = argparse.Namespace(
             model=model_path,
             output=output_path,
+            aot=aot,
+            platform=platform,
+            architectures=architectures,
+            min_deployment_version=min_deployment_version,
+            preferred_compute=preferred_compute,
             no_optimize=not optimize,
             name=entrypoint,
             no_validate=not validate,
@@ -163,12 +184,15 @@ def _build_server():
         seed: int = 0,
         entrypoint: str = "main",
     ) -> dict[str, Any]:
-        """Re-check an existing .aimodel's numerical parity vs ONNX Runtime.
+        """Check a portable .aimodel or native .aimodelc against ONNX Runtime.
+
+        Compiled assets must match the Mac and compute configuration.
+        A .aimodelc is tested directly with no CPU fallback.
 
         Requires macOS 27+ with the Core AI runtime (error.code
         "platform_unsupported" otherwise). Returns the coreai-onnx envelope;
         result.outputs carries per-output max abs/rel error and PSNR (PSNR of
-        infinity serializes as the string "inf"). The verdict follows the same
+        infinity serializes as the string "inf"). For .aimodel, the verdict follows the same
         default-fidelity policy as convert: with no compute_unit it measures the
         fp32 path (default unit, cpu_only fallback on a miss), demoting float16
         divergence and benign high-PSNR noise to the warnings

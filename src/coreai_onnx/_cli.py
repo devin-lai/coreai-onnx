@@ -10,10 +10,12 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
 from rich.console import Console
 from rich.table import Table
 
+from ._aot import PREFERRED_COMPUTE
 from ._service import _envelope, _execute_command, _Outcome
 
 console = Console()
@@ -32,15 +34,15 @@ def _require_error(outcome: _Outcome) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# human renderers (print, no computing) - output is byte-identical to the
-# pre-refactor CLI; tests/test_cli.py is the no-regression suite.
+# Human renderers. Command behavior is shared with MCP through _service.
 # ---------------------------------------------------------------------------
 
 
-def _print_verify_table(precision: dict) -> None:
+def _print_verify_table(precision: dict, *, compiled: bool = False) -> None:
     """Render a serialized verify result as a precision comparison table
     (shared by the convert and verify commands)."""
-    table = Table(title="Precision: ONNX Runtime vs .aimodel", show_header=True)
+    suffix = ".aimodelc" if compiled else ".aimodel"
+    table = Table(title=f"Precision: ONNX Runtime vs {suffix}", show_header=True)
     table.add_column("Output")
     table.add_column("Max abs error", justify="right")
     table.add_column("Max rel error", justify="right")
@@ -113,6 +115,18 @@ def _render_convert(outcome: _Outcome, args: argparse.Namespace) -> None:
         f"  Output: {r['output_path']}"
     )
 
+    if aot := r.get("aot"):
+        targets: dict[str, list[str]] = {}
+        for asset in aot["assets"]:
+            targets.setdefault(asset["platform"], []).append(asset["architecture"])
+        for platform, archs in targets.items():
+            console.print(f"  {platform}  {', '.join(archs)}", markup=False)
+        if aot["portable_path"]:
+            console.print(f"  Portable model  {aot['portable_path']}", markup=False)
+            console.print(f"  Manifest  {r['output_path']}/manifest.json", markup=False)
+        if r["precision"] is not None or err is not None:
+            console.print("The precision check covers the portable .aimodel only.")
+
     for repair in r.get("repairs") or []:
         console.print(f"[yellow]Repaired:[/yellow] {repair['summary']}")
 
@@ -134,7 +148,7 @@ def _render_convert(outcome: _Outcome, args: argparse.Namespace) -> None:
     else:
         console.print(
             "[bold red]Precision check failed[/bold red] "
-            "(outputs exceeded tolerance; the .aimodel was still written)"
+            "(outputs exceeded tolerance; the output was still written)"
         )
 
 
@@ -151,7 +165,10 @@ def _render_verify(outcome: _Outcome, args: argparse.Namespace) -> None:
             )
         return
 
-    _print_verify_table(_require_result(outcome))
+    _print_verify_table(
+        _require_result(outcome),
+        compiled=Path(args.aimodel).suffix.lower() == ".aimodelc",
+    )
     if err is None:
         console.print("[bold green]Verification passed[/bold green]")
     else:
@@ -213,11 +230,48 @@ def _build_parser() -> argparse.ArgumentParser:
     # convert
     p_convert = sub.add_parser(
         "convert",
-        help="Convert an ONNX model to .aimodel",
-        description="Convert an ONNX model to .aimodel",
+        help="Convert ONNX to .aimodel or ahead-of-time .aimodelc assets",
+        description="Convert ONNX to .aimodel or ahead-of-time .aimodelc assets",
     )
     p_convert.add_argument("model", help="Path to the .onnx model file")
-    p_convert.add_argument("-o", "--output", required=True, help="Output .aimodel path")
+    p_convert.add_argument(
+        "-o",
+        "--output",
+        required=True,
+        help="Portable .aimodel, single .aimodelc (default: this Mac), or --aot directory",
+    )
+    p_convert.add_argument(
+        "--aot",
+        action="store_true",
+        help="Build a distribution with a portable model, manifest and one .aimodelc per target. "
+        "Requires Xcode 27+ and the Metal Toolchain. Implied by a .aimodelc output.",
+    )
+    p_convert.add_argument(
+        "--platform",
+        metavar="PLATFORM",
+        help="AOT platform: iOS (also iPadOS), macOS, visionOS or all "
+        "(default: all for distributions, iOS with an architecture list)",
+    )
+    p_convert.add_argument(
+        "--architecture",
+        dest="architectures",
+        nargs="+",
+        action="extend",
+        metavar="ARCH",
+        help="One or more AOT targets, e.g. h16p h17p h18p h19p. "
+        "Repeatable. Default: all supported targets for the selected platform.",
+    )
+    p_convert.add_argument(
+        "--min-deployment-version",
+        metavar="VERSION",
+        help="Minimum OS version for AOT compilation (default: 27.0)",
+    )
+    p_convert.add_argument(
+        "--preferred-compute",
+        choices=PREFERRED_COMPUTE,
+        help="Pin the AOT preference. If omitted, retry a compiler crash once "
+        "with a GPU preference. Independent of --compute-unit.",
+    )
     p_convert.add_argument(
         "--no-optimize",
         action="store_true",
@@ -296,11 +350,13 @@ def _build_parser() -> argparse.ArgumentParser:
     # verify
     p_verify = sub.add_parser(
         "verify",
-        help="Verify .aimodel output against onnxruntime",
-        description="Verify .aimodel output against onnxruntime",
+        help="Verify a portable .aimodel or native .aimodelc against onnxruntime",
+        description="Verify a portable .aimodel or native .aimodelc against onnxruntime",
     )
     p_verify.add_argument("model", help="Path to the .onnx model file")
-    p_verify.add_argument("aimodel", help="Path to the .aimodel bundle")
+    p_verify.add_argument(
+        "aimodel", help="Path to the .aimodel or matching .aimodelc bundle"
+    )
     p_verify.add_argument(
         "--rtol",
         type=float,

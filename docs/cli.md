@@ -26,13 +26,14 @@ Exit codes: see [Exit codes (stable, all commands)](#exit-codes-stable-all-comma
 
 ## convert
 
-Convert an ONNX model to a Core AI `.aimodel` asset. By default `convert` runs a
-three-step pipeline:
+Convert ONNX to a portable `.aimodel` or to ahead-of-time (AOT) compiled
+`.aimodelc` bundles. The default pipeline has three steps.
 
 1. **Validate** — confirm the input model loads and runs on ONNX Runtime, and
    stop with a clear error if it does not. Skipped, with a note, when
    `onnxruntime` is not installed.
-2. **Convert** — lower the model and write the optimised `.aimodel`.
+2. **Convert** — lower the model, save an optimised `.aimodel` and compile
+   the requested targets if AOT is enabled.
 3. **Precision check** — run the saved `.aimodel` and print a precision
    comparison against ONNX Runtime. Skipped, with a note, off macOS or when
    `onnxruntime` is not installed.
@@ -45,12 +46,29 @@ ONNX spec semantics — both have produced wrong references on Apple Silicon
 session.
 
 ```
-coreai-onnx convert <model.onnx> -o <output.aimodel> [options]
+coreai-onnx convert model.onnx -o model.aimodel [options]
+coreai-onnx convert model.onnx -o model.aimodelc [options]
+coreai-onnx convert model.onnx --aot -o build/Model [options]
 ```
 
 Options:
 
-- `-o`, `--output` — output `.aimodel` path (required)
+- `-o`, `--output` — required output path. A `.aimodelc` suffix requests one
+  compiled bundle, defaulting to the current Mac.
+- `--aot` — build a distribution in a dedicated directory with one portable
+  model, a manifest and a compiled bundle for each supported target. Requires
+  a Mac with Xcode 27+ and the Metal Toolchain. See [AOT deployment](aot.md).
+- `--platform` — choose `iOS` (alias `iPadOS`), `macOS`, `visionOS` or `all`.
+  Distributions default to all platforms. Passing architectures without a
+  platform selects iOS.
+- `--architecture` — one or more space-separated names on one platform,
+  e.g. `--architecture h16p h17p h18p h19p`. Repeatable. A single `.aimodelc`
+  takes one architecture. For non-Mac targets specify it explicitly.
+- `--min-deployment-version` — minimum target OS for compilation (default `27.0`).
+- `--preferred-compute` — pin the compiler preference to `none`, `gpu` or
+  `neural-engine`. By default, the compiler chooses automatically and the
+  converter retries a native compiler crash once with a GPU preference.
+  These AOT options require `--aot` or a `.aimodelc` output.
 - `--no-optimize` — skip Core AI's pre-compilation rewrite (optimisation) after
   conversion (it runs by default)
 - `--name` — entrypoint function name (default: `main`)
@@ -88,7 +106,7 @@ Converted successfully
 Precision check passed
 ```
 
-Exit codes: see [Exit codes (stable, all commands)](#exit-codes-stable-all-commands). Exit `3` means the `.aimodel` was written but the precision check did not pass (exceeded tolerance, or could not run); exit `1` means conversion failed and no `.aimodel` was written.
+Exit codes: see [Exit codes (stable, all commands)](#exit-codes-stable-all-commands). Exit `3` means the requested output was written but the precision check failed or could not run. Exit `1` means conversion failed.
 
 > **Validation inputs:** the validate and precision steps feed seeded random
 > tensors. For models with index-style inputs (e.g. gather indices) those values
@@ -99,6 +117,10 @@ Exit codes: see [Exit codes (stable, all commands)](#exit-codes-stable-all-comma
 ## verify
 
 Run the converted model on random inputs and compare outputs against ONNX Runtime.
+Pass either a portable model or a single compatible Mac `.aimodelc` bundle.
+Compiled verification uses `xcrun swift` with the macOS 27+ SDK to check the
+host architecture. It runs the specified bundle with no portable or CPU
+fallback. The fp32 fallback policy below applies to portable verification.
 
 ```
 coreai-onnx verify <model.onnx> <model.aimodel> [--rtol RTOL] [--atol ATOL] [--min-psnr DB] [--compute-unit UNIT] [--seed 0] [--name ENTRYPOINT]
@@ -242,6 +264,7 @@ and works on any platform).
     "supported_ops": [ ... ],
     "runtime": {
       "convert_platforms": "any",
+      "aot": { ... },
       "verify_platforms": "macOS 27+ with the Core AI runtime",
       "onnxruntime_required_for": ["validate", "verify"]
     }
@@ -288,6 +311,12 @@ passed on the command line; `null` means the default was chosen inside
   (empty otherwise; each is `{name, summary, details}` — see
   [repair](repair.md)); `precision` is `null` when the check was skipped —
   either explicitly (`--no-verify`) or for a reason reported in `warnings`.
+  An AOT build also includes `result.aot` with `format`, `portable_path` (null
+  for a standalone bundle), `min_deployment_version`, `preferred_compute`,
+  `gpu_fallback_platforms`, `assets` (each with `platform`, `architecture` and
+  `path`) and `precision_asset`. The latter is `"portable"` because automatic
+  precision checks run on the source, even for standalone output. Use
+  `verify` for a separate comparison of a compatible compiled bundle.
 - **`verify`** — `{passed, rtol, atol, min_psnr, compute_unit, seed,
   outputs: [{name, max_abs_error, max_rel_error, psnr, passed,
   expected_nonfinite}]}` (outputs in model order; `expected_nonfinite` counts
@@ -300,16 +329,21 @@ passed on the command line; `null` means the default was chosen inside
 | `unsupported_ops` | Ops with no lowering; `details.missing` is a dict mapping op key to a list of example node names. |
 | `model_validation_failed` | The input model failed to load or run on ONNX Runtime. |
 | `conversion_failed` | A lowering failed; `details` carries `node_name` and `op_key` when known. |
-| `compiler_failed` | The Core AI compiler failed to optimize or save the program. |
+| `compiler_failed` | Core AI could not optimize, save or compile the model, or a requested bundle was incomplete. |
+| `invalid_aot_target` | The output mode, platform, deployment version or architecture selection is unsupported. |
+| `aot_unavailable` | A required Apple build tool is missing or incompatible. Check Xcode and the Metal Toolchain. |
 | `precision_check_failed` | Outputs exceeded tolerance (asset still written for `convert`). |
-| `precision_check_error` | The precision check could not run; `details.exception_type` names the exception. Includes the native Core AI runtime aborting while executing the `.aimodel` on the selected compute unit (the check runs out-of-process, so that abort is contained, not a process crash) — the `.aimodel` was still written and the conversion is unaffected; re-check with `--compute-unit cpu_only`. |
+| `precision_check_error` | The check could not run. For `convert`, the output was written. For a compiled `verify`, check host compatibility. For portable precision, try `--compute-unit cpu_only`. |
 | `invalid_model_file` | The file is not a valid ONNX model. |
 | `io_error` | The file could not be read or written. |
 | `platform_unsupported` | `verify` requires macOS 27+ with the Core AI runtime. |
 
-Warning codes: `onnxruntime_missing` (onnxruntime not installed; validation
+The `aot_gpu_fallback` warning identifies platforms that compiled successfully
+with a GPU preference after a native compiler crash.
+
+Other warning codes include `onnxruntime_missing` (onnxruntime not installed; validation
 and precision check skipped), `platform_no_runtime` (not on macOS; precision
-check skipped but `.aimodel` was written), `reference_nonfinite` (the ONNX
+check skipped but the output was written), `reference_nonfinite` (the ONNX
 Runtime reference itself contains NaN/Inf on the probe input; parity at those
 positions is checked by mask — see
 [Benign precision-check failures](#benign-precision-check-failures)),
@@ -327,7 +361,7 @@ reflects fp32 — see [The default precision verdict](#the-default-precision-ver
 | `0` | Success. |
 | `1` | Failure: bad model, unsupported ops, conversion failure, or verification failure. |
 | `2` | Platform error (`verify` on non-macOS) or usage error (argparse, reported on stderr). |
-| `3` | The `.aimodel` was written but the precision check failed or could not run (`convert` only). |
+| `3` | The output was written but the precision check failed or could not run (`convert` only). |
 
 ### Stability policy
 

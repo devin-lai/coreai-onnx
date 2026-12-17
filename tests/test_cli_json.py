@@ -846,6 +846,11 @@ def test_schema_lists_all_commands_and_flags(capsys):
     assert set(cmds) == {"convert", "inspect", "verify", "schema"}
     convert_flags = {o["flag"] for o in cmds["convert"]["options"]}
     assert {
+        "--aot",
+        "--platform",
+        "--architecture",
+        "--min-deployment-version",
+        "--preferred-compute",
         "--output",
         "--no-optimize",
         "--name",
@@ -856,6 +861,10 @@ def test_schema_lists_all_commands_and_flags(capsys):
         "--atol",
         "--seed",
     } <= convert_flags
+    aot = env["result"]["runtime"]["aot"]
+    assert aot["platforms"] == ["iOS", "macOS", "visionOS"]
+    assert aot["aliases"]["iPadOS"] == "iOS"
+    assert aot["required_ios_architectures"] == ["h16p", "h17p", "h18p", "h19p"]
     # the SUPPRESSed per-subcommand --json duplicate must NOT leak
     assert "--json" not in convert_flags
     assert [a["name"] for a in cmds["convert"]["arguments"]] == ["model"]

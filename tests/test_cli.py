@@ -391,3 +391,14 @@ def test_human_output_includes_precision_warnings(command, monkeypatch, capsys):
     output = capsys.readouterr().out
     for warning in warnings:
         assert warning["message"] in output
+
+
+def test_verify_human_output_detects_compiled_bundle_with_trailing_slash(
+    monkeypatch, capsys
+):
+    from coreai_onnx import _cli, _service
+
+    outcome = _service._Outcome(0, result={"outputs": [], "passed": True})
+    monkeypatch.setattr(_cli, "_execute_command", lambda *a: (outcome, False))
+    assert main(["verify", "m.onnx", "build/model.aimodelc/"]) == 0
+    assert ".aimodelc" in capsys.readouterr().out

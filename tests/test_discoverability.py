@@ -20,6 +20,8 @@ DOCUMENTED_ERROR_CODES = {
     "model_validation_failed",
     "conversion_failed",
     "compiler_failed",
+    "aot_unavailable",
+    "invalid_aot_target",
     "precision_check_failed",
     "precision_check_error",
     "invalid_model_file",
@@ -27,6 +29,7 @@ DOCUMENTED_ERROR_CODES = {
     "platform_unsupported",
 }
 DOCUMENTED_WARNING_CODES = {
+    "aot_gpu_fallback",
     "onnxruntime_missing",
     "platform_no_runtime",
     "reference_nonfinite",

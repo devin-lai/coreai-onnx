@@ -11,8 +11,29 @@ stable contracts (see Stability, below).
 | Convert only | `pip install coreai-onnx` | any |
 | + validation & precision checks | `pip install "coreai-onnx[verify]"` | any (the precision check itself needs macOS 27+) |
 
-Executing a converted `.aimodel` requires macOS 27+ / iOS 27+ (Core AI
-framework). Conversion itself runs anywhere.
+Portable conversion runs anywhere. AOT compilation requires Xcode 27+ with
+the Metal Toolchain on a Mac. Execution requires a compatible Core AI device.
+
+## Ahead-of-time builds
+
+    coreai-onnx convert model.onnx --aot -o build/Model --json
+
+This builds every target the toolchain reports for iOS (including iPadOS),
+macOS and visionOS. Use `--platform iOS --architecture h16p h17p h18p h19p`
+to restrict the build. The equivalent MCP parameters are `aot=true`,
+`platform="iOS"` and `architectures=["h16p", "h17p", "h18p", "h19p"]`.
+
+Pick an entry in `result.aot.assets` by platform and architecture, or use
+`result.aot.portable_path` for other Core AI devices, including tvOS and
+watchOS. A standalone `-o model.aimodelc` targets this Mac by default and
+retains no portable file. Conversion checks precision on the portable source.
+Use `verify` directly on a compatible Mac bundle to check compiled execution.
+It requires `xcrun swift` with the macOS 27+ SDK and has no CPU retry.
+See [AOT deployment](docs/aot.md) for options and a Swift loader.
+
+An `aot_gpu_fallback` warning means the compiler crashed and succeeded on a
+clean GPU-preferred retry. Read `result.aot.gpu_fallback_platforms` for affected
+platforms. Any explicit `--preferred-compute` disables this retry.
 
 ## Discover capabilities
 
@@ -180,9 +201,11 @@ installed).
 | `io_error` | file unreadable/unwritable | check path and permissions |
 | `model_validation_failed` | model does not run on ONNX Runtime | the input model is broken — fix the export, not the converter |
 | `conversion_failed` | one lowering failed (`details.node_name`/`op_key` when known, else `details: null`) | report; often a model-specific edge — file an issue with the node |
-| `compiler_failed` | Core AI compiler rejected the program | report the MLIR diagnostic in `message` |
-| `precision_check_failed` | converted, but outputs exceeded tolerance | the `.aimodel` EXISTS; inspect `result.precision` — a high PSNR (> 60 dB) means benign accumulation noise: re-run with `--min-psnr`; a NaN on the default units that disappears with `--compute-unit cpu_only` means the model is float16-unstable on GPU/ANE (conversion itself is correct); otherwise consider `--rtol/--atol`. See docs on benign causes |
-| `precision_check_error` | converted, but the check could not complete (incl. the native runtime aborting on the selected compute unit — contained, not a process crash) | the `.aimodel` EXISTS and the conversion is unaffected; re-check with `--compute-unit cpu_only` (the fp32 path), not a plain retry |
+| `compiler_failed` | Core AI failed to optimize, save or compile the model | inspect `message` and any target and exit information in `details` |
+| `aot_unavailable` | A required build tool is missing or incompatible | install the Metal Toolchain or set `COREAI_BUILD` to a compatible executable |
+| `invalid_aot_target` | Invalid output mode or unsupported target | choose a supported platform and architecture, or use a portable `.aimodel` |
+| `precision_check_failed` | converted, but outputs exceeded tolerance | the requested output exists after `convert`. Inspect `result.precision` — a high PSNR (> 60 dB) means benign accumulation noise: re-run with `--min-psnr`; a NaN on the default units that disappears with `--compute-unit cpu_only` means the model is float16-unstable on GPU/ANE (conversion itself is correct); otherwise consider `--rtol/--atol`. See docs on benign causes |
+| `precision_check_error` | converted, but the check could not complete (incl. the native runtime aborting on the selected compute unit — contained, not a process crash) | the requested output exists after `convert`. Retry the portable check with `--compute-unit cpu_only`. For compiled `verify`, check the Mac target and build settings |
 | `platform_unsupported` | `verify` needs macOS 27+ | run verify on a Mac; conversion output is unaffected |
 
 Warnings: `onnxruntime_missing` (install the `[verify]` extra to enable
@@ -198,7 +221,7 @@ diverged or could not execute on the runtime's default float16 GPU/ANE unit but
 is faithful on fp32; the verdict reflects the fp32 path and
 `result.precision.compute_unit` is `"cpu_only"`).
 
-By default the precision verdict measures fp32 conversion fidelity: the check
+For portable models the default precision verdict measures fp32 conversion fidelity. The check
 runs on the runtime's fast default unit and, only on a miss, re-runs on
 `cpu_only` for the verdict (so float16-only divergence and benign noise are
 warnings, not failures). `result.precision.compute_unit` is the effective unit
@@ -213,10 +236,10 @@ path the verdict (no fallback).
 | 0 | success |
 | 1 | failure (bad model, unsupported ops, conversion/verification failure) |
 | 2 | usage error (argparse on stderr, no JSON) or platform error (`platform_unsupported`, with a JSON envelope) |
-| 3 | `.aimodel` written but the precision check failed or could not run |
+| 3 | Output written but the precision check failed or could not run |
 
 Exit 3 from `convert` and `precision_check_failed`/`precision_check_error`
-mean you HAVE a converted model — decide whether the precision report is
+mean you have a converted model — decide whether the precision report is
 acceptable instead of treating it as fatal. (From `verify`, the same two
 codes exit 1: nothing was written, the check simply failed.)
 
@@ -228,7 +251,7 @@ codes, warning codes, and exit codes are append-only. Pin nothing else.
 ## Python API
 
 The same pipeline is available as a library (`coreai_onnx.convert`,
-`analyze`, `verify`, `supported_ops`) returning typed objects — see the
+`convert_aot`, `analyze`, `verify`, `supported_ops`) returning typed objects — see the
 [docs](https://devin-lai.github.io/coreai-onnx/). Note `verify` is
 `async`: `await` it or wrap it in `asyncio.run(...)`.
 

@@ -6,18 +6,20 @@
 [![PyPI](https://img.shields.io/pypi/v/coreai-onnx?label=pypi&cacheSeconds=300)](https://pypi.org/project/coreai-onnx/)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 
-**ONNX → Apple Core AI (`.aimodel`) converter for on-device inference.**
+**ONNX → Apple Core AI (`.aimodel` and `.aimodelc`) converter for on-device inference.**
 
 Bring ONNX models exported from PyTorch and other ONNX-compatible frameworks
-to Apple's Core AI runtime on Apple silicon. coreai-onnx converts models into
-`.aimodel` bundles with **143 built-in ONNX operator lowerings**, graph
-optimization, and numerical verification against ONNX Runtime.
+to Apple's Core AI runtime on Apple silicon. coreai-onnx produces portable
+`.aimodel` bundles and ahead-of-time (AOT) compiled `.aimodelc` bundles.
+It supports **143 built-in ONNX operator lowerings**, graph optimization,
+and numerical verification against ONNX Runtime.
 
 Use the **Python API**, **command-line interface (CLI)**, or **Model Context
 Protocol (MCP) server** to inspect operator coverage, convert models, and check
 output precision in your development or AI agent workflow.
 
 [Documentation](https://devin-lai.github.io/coreai-onnx/) ·
+[AOT deployment](docs/aot.md) ·
 [Supported ONNX operators](https://devin-lai.github.io/coreai-onnx/coverage.html) ·
 [MCP server](https://devin-lai.github.io/coreai-onnx/mcp.html) ·
 [PyPI](https://pypi.org/project/coreai-onnx/) ·
@@ -30,9 +32,9 @@ pip install coreai-onnx                    # conversion only
 pip install "coreai-onnx[verify]"          # + numerical verification via onnxruntime
 ```
 
-Requires **Python 3.11–3.14**. Conversion runs on macOS, Linux, and Windows.
-Executing `.aimodel` bundles requires **macOS 27+ / iOS 27+** with the Core AI
-framework; precision verification runs on macOS 27+.
+Requires **Python 3.11–3.14**. Portable conversion runs on macOS, Linux, and
+Windows. AOT compilation requires a Mac with Xcode 27+ and the Metal Toolchain.
+Precision verification runs on macOS 27+.
 
 ## Quickstart
 
@@ -87,6 +89,24 @@ Converted successfully
 Precision check passed
 ```
 
+## Compile for Apple devices
+
+```bash
+coreai-onnx convert model.onnx --aot -o build/Model
+```
+
+This builds one `.aimodelc` per supported architecture for iPhone, iPad,
+Mac, and Apple Vision Pro. The output directory also contains a portable
+`.aimodel` and a manifest. In Python, call
+`coreai_onnx.convert_aot("model.onnx", "build/Model")`.
+
+To build a single bundle for this Mac, use `-o model.aimodelc`. Add
+`--platform iOS --architecture h19p` to target a specific iOS architecture.
+Conversion checks precision on the portable model. Run `coreai-onnx verify
+model.onnx model.aimodelc` to test a compatible compiled bundle on your Mac.
+See [AOT deployment](docs/aot.md) for target selection and a Swift loader
+with portable fallback.
+
 ## Architecture
 
 <p align="center">
@@ -139,15 +159,17 @@ returns one stable envelope with documented error and exit codes.
       ...
   ```
 
-- **Conversion runs anywhere** — macOS, Linux, or Windows; no Apple hardware
-  needed for the conversion step itself.
+- **Portable conversion runs anywhere** — create `.aimodel` bundles on macOS,
+  Linux, or Windows without Apple hardware.
 
 ## Runtime requirements
 
 | Task | Platform |
 |------|----------|
 | Convert ONNX → `.aimodel` | Any (macOS, Linux, Windows) |
-| Execute `.aimodel` | macOS 27+ / iOS 27+ (Core AI framework) |
+| Compile ONNX → `.aimodelc` | Mac with Xcode 27+ and the Metal Toolchain |
+| Execute `.aimodel` | Core AI devices running OS 27+ |
+| Execute `.aimodelc` | Matching iOS/iPadOS, macOS, or visionOS device and deployment version |
 | Verify parity (`verify` subcommand) | macOS 27+ + `onnxruntime` |
 
 ## CI scope
@@ -173,7 +195,7 @@ validation must be run locally on macOS 27 + Xcode 27 beta.
 
 | Package | Role |
 |---------|------|
-| **coreai-onnx** | Convert ONNX models to `.aimodel` (this package) |
+| **coreai-onnx** | Convert ONNX models to `.aimodel` or `.aimodelc` (this package) |
 | coreai-torch | Export PyTorch models directly to Core AI via `torch.export` |
 | coreai-opt | Post-conversion optimisation passes (quantisation, pruning) |
 | coreai-models | Pre-converted `.aimodel` hub for common model families |

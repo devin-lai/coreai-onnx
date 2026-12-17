@@ -6,6 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- ONNX to `.aimodelc` conversion through `convert --aot`, `convert_aot()` and
+  MCP. Build one target or a complete distribution for iOS/iPadOS, macOS
+  and visionOS, with a portable fallback and a manifest.
+- Native verification of compatible compiled bundles on macOS 27+.
+
 ### Changed
 
 - Preprocessing shares a lightweight graph between validation and shape

@@ -62,6 +62,11 @@ async def test_list_tools_exposes_four_tools():
         "atol",
         "seed",
         "entrypoint",
+        "aot",
+        "platform",
+        "architectures",
+        "min_deployment_version",
+        "preferred_compute",
     } <= set(convert_props)
     # every tool must carry a non-empty description (it's the agent-facing doc)
     assert all(t.description for t in tools)
@@ -265,3 +270,53 @@ def test_main_without_mcp_extra_exits_2(monkeypatch, capsys):
     err = capsys.readouterr().err
     assert rc == 2
     assert "coreai-onnx[mcp]" in err
+
+
+async def test_aot_matches_cli(tmp_path, capsys, monkeypatch):
+    from coreai_onnx._cli import main
+    from coreai_onnx._coreai_build import CoreAIBuild
+
+    source = relu_model_file(tmp_path)
+    output = str(tmp_path / "Models")
+    # Reject the same unsupported target through both public surfaces.
+    monkeypatch.setattr(CoreAIBuild, "__init__", lambda self: None)
+    monkeypatch.setattr(CoreAIBuild, "architectures", lambda *args: ("h17g",))
+    payload = await _call(
+        "convert_model",
+        {
+            "model_path": source,
+            "output_path": output,
+            "aot": True,
+            "platform": "macOS",
+            "architectures": ["h19p"],
+            "min_deployment_version": "27.2",
+            "preferred_compute": "gpu",
+            "validate": False,
+            "verify": False,
+        },
+    )
+    assert payload["error"]["code"] == "invalid_aot_target"
+    assert (
+        main(
+            [
+                "convert",
+                source,
+                "-o",
+                output,
+                "--json",
+                "--aot",
+                "--platform",
+                "macOS",
+                "--architecture",
+                "h19p",
+                "--min-deployment-version",
+                "27.2",
+                "--preferred-compute",
+                "gpu",
+                "--no-validate",
+                "--no-verify",
+            ]
+        )
+        == 1
+    )
+    assert payload == json.loads(capsys.readouterr().out)

@@ -31,6 +31,20 @@ it. Call `save_asset()` directly; coreai-core 1.0.0b3 removed the separate
 `AIProgram.optimize()` method. Pass `optimize=False` to inspect the IR before
 optimization.
 
+## Compile ahead of time on a Mac
+
+With Xcode 27+ and the Metal Toolchain, build every supported target for
+iPhone, iPad, Mac and Apple Vision Pro in a single conversion.
+
+```python
+build = coreai_onnx.convert_aot("model.onnx", "build/Model")
+for asset in build.assets:
+    print(asset.platform, asset.architecture, asset.path)
+```
+
+The [AOT deployment guide](aot.md) shows how to select specific architectures,
+load the right bundle on the device and use the portable fallback.
+
 ## CLI examples
 
 **Inspect coverage before converting:**
@@ -71,12 +85,10 @@ additive mask, and a float `scale` attribute (default `E**-0.5`).
 
 ## Runtime note
 
-**Conversion** (producing `.aimodel` files) works on any platform: macOS, Linux,
-Windows. The converter does not invoke the Core AI runtime.
-
-**Execution** of `.aimodel` files requires **macOS 27+** or **iOS 27+** with the Core
-AI framework present. Parity tests and the `verify` command require the runtime and
-will be skipped automatically on unsupported platforms.
+**Portable conversion** works on macOS, Linux and Windows. **Execution** requires
+a Core AI device running OS 27 or later. The CLI skips the automatic precision
+check off macOS 27+. A standalone `verify` request on an unsupported host
+returns `platform_unsupported`.
 
 ## Next steps
 

@@ -3,7 +3,7 @@
 # Use of this source code is governed by a BSD-3-clause license that can
 # be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
-"""Out-of-process execution of a saved .aimodel, for crash isolation.
+"""Out-of-process execution of a saved Core AI asset, for crash isolation.
 
 Running a converted program enters the native Core AI runtime, which can
 *abort the process* (call ``abort()``, not raise) when it cannot execute a
@@ -40,7 +40,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import signal
+import site
 import subprocess
 import sys
 import tempfile
@@ -54,6 +56,40 @@ from .errors import CoreaiOnnxError
 _WORKER_MODULE = "coreai_onnx._verify_worker"
 
 
+def _worker_env(*, compiled: bool) -> dict[str, str] | None:
+    """Build subprocess environment overrides, or None to inherit unchanged.
+
+    Some coreai-core wheels select the bundled runtime by default; only the
+    system runtime loads compiled assets, so set USE_OS_COREAI=1 when not
+    explicitly overridden. Also propagate the active package's source root on
+    PYTHONPATH when loaded off-site (e.g. via pytest's pythonpath or sys.path)
+    so the worker always imports the same coreai_onnx checkout.
+    """
+    updates: dict[str, str] = {}
+    if (
+        compiled
+        and sys.platform == "darwin"
+        and "USE_LOCAL_COREAI" not in os.environ
+        and "USE_OS_COREAI" not in os.environ
+    ):
+        updates["USE_OS_COREAI"] = "1"
+
+    pkg_root = str(Path(__file__).resolve().parents[1])
+    existing = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
+    if not any(str(Path(p).resolve()) == pkg_root for p in existing):
+        site_dirs = {
+            str(Path(p).resolve())
+            for p in (*site.getsitepackages(), site.getusersitepackages())
+            if p
+        }
+        if pkg_root not in site_dirs:
+            updates["PYTHONPATH"] = os.pathsep.join([pkg_root, *existing])
+
+    if not updates:
+        return None
+    return {**os.environ, **updates}
+
+
 def run_asset_isolated(
     aimodel_path: str | Path,
     inputs: dict[str, np.ndarray],
@@ -61,7 +97,7 @@ def run_asset_isolated(
     entrypoint: str,
     compute_unit: str | None,
 ) -> dict[str, np.ndarray]:
-    """Run the .aimodel in a child process; return ``{output_name: array}``.
+    """Run the Core AI asset in a child process; return ``{output_name: array}``.
 
     Raises ``CoreaiOnnxError`` if the child crashes (native abort / signal /
     non-zero exit) or reports a handled exception, so the caller's existing
@@ -83,17 +119,26 @@ def run_asset_isolated(
                 }
             )
         )
+        compiled = Path(aimodel_path).suffix.lower() == ".aimodelc"
         proc = subprocess.run(
             [sys.executable, "-m", _WORKER_MODULE, str(workdir)],
             capture_output=True,
             text=True,
             check=False,
+            env=_worker_env(compiled=compiled),
         )
-        return _interpret(proc.returncode, proc.stderr, workdir, output_names)
+        return _interpret(
+            proc.returncode, proc.stderr, workdir, output_names, compiled=compiled
+        )
 
 
 def _interpret(
-    returncode: int, stderr: str, workdir: Path, output_names: list[str]
+    returncode: int,
+    stderr: str,
+    workdir: Path,
+    output_names: list[str],
+    *,
+    compiled: bool = False,
 ) -> dict[str, np.ndarray]:
     """Map a finished child process to outputs or a ``CoreaiOnnxError``.
 
@@ -107,14 +152,15 @@ def _interpret(
             return {n: np.array(data[f"arr_{i}"]) for i, n in enumerate(output_names)}
     if error_file.exists():
         info = json.loads(error_file.read_text())
+        suffix = ".aimodelc" if compiled else ".aimodel"
         raise CoreaiOnnxError(
-            f"running the .aimodel raised "
+            f"running the {suffix} raised "
             f"{info.get('type', 'Error')}: {info.get('message', '')}"
         )
-    raise CoreaiOnnxError(_crash_message(returncode, stderr))
+    raise CoreaiOnnxError(_crash_message(returncode, stderr, compiled=compiled))
 
 
-def _crash_message(returncode: int, stderr: str) -> str:
+def _crash_message(returncode: int, stderr: str, *, compiled: bool = False) -> str:
     lines = [ln for ln in (stderr or "").strip().splitlines() if ln.strip()]
     detail = f" ({lines[-1].strip()})" if lines else ""
     if returncode < 0:
@@ -125,6 +171,11 @@ def _crash_message(returncode: int, stderr: str) -> str:
         cause = f"the Core AI runtime aborted (killed by {signame})"
     else:
         cause = f"the Core AI runtime exited abnormally (exit code {returncode})"
+    if compiled:
+        return (
+            f"{cause} while executing the .aimodelc{detail}. Check that the "
+            "compiled model matches this Mac's runtime and compute settings."
+        )
     return (
         f"{cause} while executing the .aimodel{detail}. The conversion itself is "
         "unaffected and the .aimodel was written; the runtime could not execute "
@@ -140,8 +191,7 @@ def _worker_main(argv: list[str]) -> int:
     try:
         with np.load(workdir / "inputs.npz") as data:
             inputs = {
-                n: np.array(data[f"arr_{i}"])
-                for i, n in enumerate(meta["input_names"])
+                n: np.array(data[f"arr_{i}"]) for i, n in enumerate(meta["input_names"])
             }
         # Imported here (not at module top) so the parent side stays importable
         # without the native runtime, and to break the _verify <-> worker cycle.

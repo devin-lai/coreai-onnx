@@ -27,6 +27,10 @@ def test_asset_metadata_identifies_converter():
     assert metadata.model_description == f"Converted with coreai-onnx: {_REPOSITORY}"
     assert metadata.creator_defined_metadata["coreai_onnx.repository"] == _REPOSITORY
     assert metadata.creator_defined_metadata["coreai_onnx.license"] == _LICENSE
+    assert (
+        metadata.creator_defined_metadata["coreai_onnx.version"]
+        == coreai_onnx.__version__
+    )
 
 
 @pytest.mark.parametrize("version", ["26.1", "14.7", "", "invalid"])
@@ -164,3 +168,23 @@ def test_convert_skips_precision_on_old_macos(staged_conversion, monkeypatch):
     outcome, _ = _service._execute_command("convert", args)
     assert outcome.error is None
     assert [w["code"] for w in outcome.warnings] == ["platform_no_runtime"]
+
+
+def test_interruption_after_moving_previous_asset_keeps_backup(
+    staged_conversion, monkeypatch
+):
+    _, output, args = staged_conversion
+    rename = Path.rename
+
+    def interrupt(self, target):
+        result = rename(self, target)
+        if self == output:
+            raise KeyboardInterrupt
+        return result
+
+    monkeypatch.setattr(Path, "rename", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        _service._execute_command("convert", args)
+    backups = list(output.parent.glob(".coreai_onnx_*/previous/program.mlirb"))
+    assert len(backups) == 1
+    assert backups[0].read_bytes() == b"original model"

@@ -1,13 +1,13 @@
 # coreai-onnx
 
-**coreai-onnx** converts ONNX models into Apple's Core AI `.aimodel` format for
-on-device inference on Apple silicon. It supports 143 built-in ONNX operator
+**coreai-onnx** converts ONNX models into portable Core AI `.aimodel` and
+precompiled `.aimodelc` bundles for Apple silicon. It supports 143 built-in ONNX operator
 lowerings, graph optimization, and numerical verification against ONNX Runtime.
 
 Convert models exported from PyTorch and other ONNX-compatible frameworks through
 the Python API, command-line interface (CLI), or Model Context Protocol (MCP)
-server. Conversion runs on macOS, Linux, and Windows; executing `.aimodel` bundles
-requires macOS 27+ / iOS 27+ with the Core AI framework.
+server. Portable conversion runs on macOS, Linux and Windows. Ahead-of-time
+compilation requires Xcode 27+ and the Metal Toolchain on a Mac.
 
 [Get started](quickstart.md) · [Supported ONNX operators](coverage.md) ·
 [MCP server](mcp.md) · [GitHub](https://github.com/devin-lai/coreai-onnx) ·
@@ -18,6 +18,7 @@ requires macOS 27+ / iOS 27+ with the Core AI framework.
 :caption: Contents
 
 quickstart
+aot
 cli
 agents
 mcp
