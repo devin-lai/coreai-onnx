@@ -2,6 +2,7 @@
 
 *.onnx binary
 *.aimodel/** binary
+*.aimodelc/** binary
 *.mlirb binary
 
 *.gif binary

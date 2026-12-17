@@ -93,18 +93,43 @@ def _require_matching_param_shapes(
 
 
 def _axis_param(x: Value, scale: Value, axis: int, op_name: str) -> Value:
-    scale_rank = tensor_type(scale).rank
+    scale_type = tensor_type(scale)
+    scale_rank = scale_type.rank
     x_rank = tensor_type(x).rank
     if x_rank == 0:
         raise ValueError(f"{op_name}: scalar inputs are not supported")
     if scale_rank == 0:
         return coreai.constant(np.arange(x_rank, dtype=np.int32))
     if scale_rank == 1:
-        return coreai.constant(np.array(normalize_axis(axis, x_rank), dtype=np.int32))
+        norm_axis = normalize_axis(axis, x_rank)
+        if not 0 <= norm_axis < x_rank:
+            raise ValueError(
+                f"{op_name}: axis {axis} is out of range for input rank {x_rank}"
+            )
+        dim = tensor_type(x).shape[norm_axis]
+        scale_dim = scale_type.shape[0]
+        if dim >= 0 and scale_dim != dim:
+            raise ValueError(
+                f"{op_name}: per-axis scale length {scale_dim} does not match "
+                f"input axis {norm_axis} dimension {dim}"
+            )
+        return coreai.constant(np.array(norm_axis, dtype=np.int32))
     raise ValueError(
         f"{op_name}: blocked quantization is not supported; scale rank is "
         f"{scale_rank}, expected scalar or 1-D per-axis scale"
     )
+
+
+def _normalize_per_tensor_pair(scale: Value, zero_point: Value) -> tuple[Value, Value]:
+    """Treat a 1-element 1-D scale/zero_point as scalar per-tensor quantization.
+
+    ONNX permits either a scalar or a shape-(1,) tensor for per-tensor
+    quantization. Passing shape-(1,) as a per-axis parameter to coreai would
+    index out of bounds whenever x.shape[axis] > 1.
+    """
+    if tuple(tensor_type(scale).shape) == (1,):
+        return coreai.shrink_dims(scale, [0]), coreai.shrink_dims(zero_point, [0])
+    return scale, zero_point
 
 
 def _dequantize_linear_value(
@@ -112,6 +137,7 @@ def _dequantize_linear_value(
 ) -> Value:
     _quantized_param_dtype(tensor_type(zero_point).element_type, op_name)
     _require_matching_param_shapes(scale, zero_point, "scale", "zero_point", op_name)
+    scale, zero_point = _normalize_per_tensor_pair(scale, zero_point)
     offset2 = _zero_param_like(scale, tensor_type(scale).element_type, op_name)
     return coreai.dequantize(
         x, scale, zero_point, offset2, _axis_param(x, scale, axis, op_name)
@@ -123,6 +149,7 @@ def _quantize_linear_value(
 ) -> Value:
     _quantized_param_dtype(tensor_type(zero_point).element_type, op_name)
     _require_matching_param_shapes(scale, zero_point, "scale", "zero_point", op_name)
+    scale, zero_point = _normalize_per_tensor_pair(scale, zero_point)
     offset2 = _zero_param_like(scale, tensor_type(x).element_type, op_name)
     return coreai.quantize(
         x, scale, zero_point, offset2, _axis_param(x, scale, axis, op_name)
@@ -186,16 +213,20 @@ def replace_dequantize_linear(
     )
 
 
-def _require_scalar_qparam(v: Value, name: str, op_name: str) -> None:
-    if tensor_type(v).rank != 0:
-        raise ValueError(f"{op_name}: {name} must be scalar")
+def _require_scalar_qparam(v: Value, name: str, op_name: str) -> Value:
+    shape = tuple(tensor_type(v).shape)
+    if not shape:
+        return v
+    if shape == (1,):
+        return coreai.shrink_dims(v, [0])
+    raise ValueError(f"{op_name}: {name} must be scalar")
 
 
 def _require_per_tensor_or_output_channel_qparam(
     v: Value, name: str, out_channels: int, op_name: str
 ) -> None:
     shape = _param_shape(v, name, op_name)
-    if shape and shape != (out_channels,):
+    if shape and shape not in ((1,), (out_channels,)):
         raise ValueError(
             f"{op_name}: {name} must be scalar or length {out_channels}, got {shape}"
         )
@@ -226,15 +257,12 @@ def replace_qlinear_matmul(
         y_zero_point,
     ) = operands(values_map, node, list(range(8)))
 
-    for name, value in (
-        ("a_scale", a_scale),
-        ("a_zero_point", a_zero_point),
-        ("b_scale", b_scale),
-        ("b_zero_point", b_zero_point),
-        ("y_scale", y_scale),
-        ("y_zero_point", y_zero_point),
-    ):
-        _require_scalar_qparam(value, name, "QLinearMatMul")
+    a_scale = _require_scalar_qparam(a_scale, "a_scale", "QLinearMatMul")
+    a_zero_point = _require_scalar_qparam(a_zero_point, "a_zero_point", "QLinearMatMul")
+    b_scale = _require_scalar_qparam(b_scale, "b_scale", "QLinearMatMul")
+    b_zero_point = _require_scalar_qparam(b_zero_point, "b_zero_point", "QLinearMatMul")
+    y_scale = _require_scalar_qparam(y_scale, "y_scale", "QLinearMatMul")
+    y_zero_point = _require_scalar_qparam(y_zero_point, "y_zero_point", "QLinearMatMul")
 
     a = _dequantize_linear_value(
         a,
@@ -273,13 +301,10 @@ def replace_qlinear_conv(
     if out_channels < 0:
         raise ValueError("QLinearConv: weight output channels must be static")
 
-    for name, value in (
-        ("x_scale", x_scale),
-        ("x_zero_point", x_zero_point),
-        ("y_scale", y_scale),
-        ("y_zero_point", y_zero_point),
-    ):
-        _require_scalar_qparam(value, name, "QLinearConv")
+    x_scale = _require_scalar_qparam(x_scale, "x_scale", "QLinearConv")
+    x_zero_point = _require_scalar_qparam(x_zero_point, "x_zero_point", "QLinearConv")
+    y_scale = _require_scalar_qparam(y_scale, "y_scale", "QLinearConv")
+    y_zero_point = _require_scalar_qparam(y_zero_point, "y_zero_point", "QLinearConv")
     for name, value in (
         ("w_scale", weight_scale),
         ("w_zero_point", weight_zero_point),

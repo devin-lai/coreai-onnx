@@ -49,3 +49,14 @@ class ModelValidationError(CoreaiOnnxError):
     is reported as a problem with the input rather than surfacing later as an
     opaque conversion or runtime failure.
     """
+
+
+class AOTError(CoreaiOnnxError):
+    """An invalid target, unavailable toolchain, or failed AOT compilation."""
+
+    def __init__(
+        self, message: str, *, code: str = "compiler_failed", **details: object
+    ) -> None:
+        self.code = code
+        self.details = details
+        super().__init__(message)

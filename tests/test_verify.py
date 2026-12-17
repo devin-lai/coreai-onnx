@@ -6,6 +6,8 @@
 """Tests for numerical verification against onnxruntime."""
 
 import math
+from contextlib import nullcontext
+from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import onnx
@@ -479,6 +481,56 @@ def test_compare_min_psnr_does_not_mask_nan_mismatch():
 # ---------------------------------------------------------------------------
 # compute_unit selection
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("filename", "unit", "expected"),
+    [
+        ("m.aimodel", None, None),
+        ("m.h17g.aimodelc", None, "default"),
+        ("m.aimodelc", "cpu_only", "cpu_only"),
+    ],
+)
+async def test_asset_loader_options(tmp_path, monkeypatch, filename, unit, expected):
+    from coreai.authoring import AIModelAsset
+    from coreai.runtime import SpecializationOptions
+
+    from coreai_onnx import _aot
+    from coreai_onnx._verify import _execute_asset
+
+    preflight = Mock()
+    load = Mock()
+    model = Mock()
+    load.return_value.executable.return_value = nullcontext(model)
+    model.load_function.return_value = AsyncMock(return_value={})
+    monkeypatch.setattr(_aot, "check_native_asset", preflight)
+    monkeypatch.setattr(AIModelAsset, "load", load)
+    monkeypatch.setattr(SpecializationOptions, "is_supported", lambda: True)
+    monkeypatch.setattr(SpecializationOptions, "default", lambda: "default")
+    monkeypatch.setattr(SpecializationOptions, "cpu_only", lambda: "cpu_only")
+
+    path = tmp_path / filename
+    path.mkdir()
+    await _execute_asset(str(path), {}, [], "encoder", unit)
+    if path.suffix == ".aimodelc":
+        preflight.assert_called_once_with(path)
+    else:
+        preflight.assert_not_called()
+    load.assert_called_once_with(path)
+    load.return_value.executable.assert_called_once_with(expected)
+    model.load_function.assert_called_once_with("encoder")
+
+
+async def test_compiled_asset_requires_system_runtime(tmp_path, monkeypatch):
+    from coreai.runtime import SpecializationOptions
+
+    from coreai_onnx._verify import _execute_asset
+
+    monkeypatch.setattr(SpecializationOptions, "is_supported", lambda: False)
+    path = tmp_path / "m.aimodelc"
+    path.mkdir()
+    with pytest.raises(coreai_onnx.CoreaiOnnxError, match="system Core AI runtime"):
+        await _execute_asset(path, {}, [], "main", None)
 
 
 @coreai_runtime_test

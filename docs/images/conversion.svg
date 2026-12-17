@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 190" width="1000" height="190" role="img" aria-labelledby="title desc">
+  <title id="title">From ONNX to Apple Core AI</title>
+  <desc id="desc">Convert an ONNX graph to a portable .aimodel bundle. Optionally compile it on a Mac to get a device-specific .aimodelc bundle.</desc>
+  <defs>
+    <linearGradient id="back" x2="1" y2=".4">
+      <stop stop-color="#081d2c"/>
+      <stop offset=".53" stop-color="#101a37"/>
+      <stop offset="1" stop-color="#241738"/>
+    </linearGradient>
+    <linearGradient id="flow">
+      <stop stop-color="#54eed0"/>
+      <stop offset=".5" stop-color="#7dbaff"/>
+      <stop offset="1" stop-color="#da9bff"/>
+    </linearGradient>
+    <linearGradient id="layer" x2=".8" y2="1">
+      <stop stop-color="#a9f9ff"/>
+      <stop offset="1" stop-color="#628aff"/>
+    </linearGradient>
+    <linearGradient id="chip" x2="1" y2="1">
+      <stop stop-color="#ad8cff"/>
+      <stop offset="1" stop-color="#ffb4ed"/>
+    </linearGradient>
+    <pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="10" cy="10" r="1" fill="#d3e9ff" opacity=".12"/>
+    </pattern>
+  </defs>
+  <rect width="1000" height="190" rx="18" fill="url(#back)"/>
+  <rect width="1000" height="190" rx="18" fill="url(#dots)"/>
+  <g fill="none" stroke="url(#flow)" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M207 60 C290 60 320 110 423 84 M207 108 C290 108 320 58 423 84 M577 84 C680 58 710 108 793 108 M577 84 C680 110 710 60 793 60" opacity=".24" stroke-width="1.5"/>
+    <path d="M207 84 H425 l-9 -7 m9 7 -9 7 M577 84 H795 l-9 -7 m9 7 -9 7" stroke-width="2.5"/>
+  </g>
+  <g transform="translate(146 76)" stroke="#5befd6">
+    <path d="M-37 -21 0 -35 37 -21 0 0 -37 -21 M-37 21 0 35 37 21 0 0 -37 21 M-37 -21 0 35 M-37 21 0 -35 M0 -35 37 21 M0 35 37 -21" fill="none" stroke-width="1.8" opacity=".72"/>
+    <g fill="#0b333f" stroke-width="3">
+      <circle cx="-37" cy="-21" r="7"/>
+      <circle cx="-37" cy="21" r="7"/>
+      <circle cy="-35" r="7"/>
+      <circle r="7" fill="#5befd6"/>
+      <circle cy="35" r="7"/>
+      <circle cx="37" cy="-21" r="7"/>
+      <circle cx="37" cy="21" r="7"/>
+    </g>
+  </g>
+  <g transform="translate(500 76)" stroke-linejoin="round" stroke-width="2.5">
+    <path d="M-48 19 0 -5 48 19 0 43Z" stroke="#738bff" fill="#26387d"/>
+    <path d="M-48 0 0 -24 48 0 0 24Z" stroke="#79b9ff" fill="#305bb0"/>
+    <path d="M-48 -19 0 -43 48 -19 0 5Z" stroke="#a9e8ff" fill="url(#layer)"/>
+    <path d="M-22 -19 0 -30 22 -19 0 -8Z" fill="#163878"/>
+  </g>
+  <g transform="translate(854 76)" stroke="url(#chip)">
+    <path d="M-21 -44v88 M-7 -44v88 M7 -44v88 M21 -44v88 M-44 -21h88 M-44 -7h88 M-44 7h88 M-44 21h88" stroke-width="3" stroke-linecap="round"/>
+    <rect x="-34" y="-34" width="68" height="68" rx="11" fill="#281c48" stroke-width="3"/>
+    <rect x="-24" y="-24" width="48" height="48" rx="6" fill="url(#chip)"/>
+    <path d="M4 -17 -13 3 H-2 L-5 17 13 -4 H2Z" stroke="none" fill="#281c48"/>
+  </g>
+  <g text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+    <g font-size="22" font-weight="600" fill="#f3f7ff">
+      <text x="146" y="158">model.onnx</text>
+      <text x="500" y="158">model.aimodel</text>
+      <text x="854" y="158">model.aimodelc</text>
+    </g>
+    <g font-size="18">
+      <text x="316" y="56" fill="#8be4ec">convert</text>
+      <text x="686" y="56" fill="#c6baff">compile</text>
+    </g>
+  </g>
+</svg>

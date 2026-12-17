@@ -26,9 +26,28 @@ The server speaks stdio. It exposes four tools:
 | Tool | Parameters | Wraps |
 |---|---|---|
 | `inspect_model` | `model_path` | `coreai-onnx inspect` |
-| `convert_model` | `model_path`, `output_path`, `optimize=true`, `validate=true`, `verify=true`, `rtol`, `atol`, `min_psnr`, `compute_unit`, `seed`, `entrypoint` | `coreai-onnx convert` |
+| `convert_model` | `model_path`, `output_path`, `optimize=true`, `validate=true`, `verify=true`, `repair=false`, `aot=false`, `platform`, `architectures`, `min_deployment_version`, `preferred_compute`, `rtol`, `atol`, `min_psnr`, `compute_unit`, `seed`, `entrypoint` | `coreai-onnx convert` |
 | `verify_model` | `model_path`, `aimodel_path`, `rtol`, `atol`, `min_psnr`, `compute_unit`, `seed`, `entrypoint` | `coreai-onnx verify` |
 | `get_schema` | — | `coreai-onnx schema` |
+
+## Compile for multiple devices
+
+Call `convert_model` on a Mac with Xcode 27+ and the Metal Toolchain.
+
+```json
+{
+  "model_path": "model.onnx",
+  "output_path": "build/Phones",
+  "aot": true,
+  "platform": "iOS",
+  "architectures": ["h16p", "h17p", "h18p", "h19p"]
+}
+```
+
+Omit `platform` and `architectures` to target every supported device family.
+Read `result.aot.assets` for the compiled paths. Conversion checks the portable
+source. Pass a compatible Mac `.aimodelc` to `verify_model` for a native check.
+See [AOT deployment](aot.md) for options and runtime requirements.
 
 ## One contract
 

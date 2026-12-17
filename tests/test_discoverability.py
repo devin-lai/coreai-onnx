@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from coreai_onnx import _service
+from coreai_onnx import __version__, _service
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -20,6 +20,8 @@ DOCUMENTED_ERROR_CODES = {
     "model_validation_failed",
     "conversion_failed",
     "compiler_failed",
+    "aot_unavailable",
+    "invalid_aot_target",
     "precision_check_failed",
     "precision_check_error",
     "invalid_model_file",
@@ -27,6 +29,7 @@ DOCUMENTED_ERROR_CODES = {
     "platform_unsupported",
 }
 DOCUMENTED_WARNING_CODES = {
+    "aot_gpu_fallback",
     "onnxruntime_missing",
     "platform_no_runtime",
     "reference_nonfinite",
@@ -115,7 +118,7 @@ def test_pyproject_metadata_complete():
     project = data["project"]
     classifiers = project["classifiers"]
     assert project["name"] == "coreai-onnx"
-    assert project["version"] == "1.2.1"
+    assert project["version"] == __version__ == "1.3.0"
     assert "Development Status :: 5 - Production/Stable" in classifiers
     assert "Programming Language :: Python :: 3.11" in classifiers
     assert "Programming Language :: Python :: 3.12" in classifiers

@@ -6,6 +6,20 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-17
+
+### Added
+
+- Compile ONNX models ahead of time with `convert --aot`, Python's
+  `convert_aot()` or MCP. Build a single `.aimodelc` or a distribution for
+  iOS/iPadOS, macOS and visionOS with a portable fallback and a manifest.
+- Verify a compatible compiled bundle directly on macOS 27+ with
+  `coreai-onnx verify model.onnx model.aimodelc`.
+- If the compiler crashes during automatic target builds, the converter
+  retries the affected platform once with a GPU preference and reports
+  successful retries as `aot_gpu_fallback`. An explicit `--preferred-compute`
+  disables the retry.
+
 ### Changed
 
 - Preprocessing shares a lightweight graph between validation and shape
@@ -24,6 +38,20 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Verification reports the path of a missing `.aimodel` or `.aimodelc`
+  before calling the native loader, which could crash on a missing bundle.
+- Vector dot products in `MatMul` and `Einsum` avoid a crash in the Core AI
+  CPU compiler. `Einsum` also handles broadcasting along contracted axes.
+- Attention fusion recognizes scaled masks on either side of an addition
+  and respects local tensor shapes in nested graphs.
+- `Reshape` can copy a dynamic input dimension with a zero in the target
+  shape. `Split` and `If` preserve output positions when a result is omitted.
+- Nearest-neighbor `GridSample` with zero padding rounds half-pixel ties
+  correctly at image boundaries. `OneHot` preserves fractional indices and
+  `Compress` ignores excess condition entries on static axes.
+- Normalization and quantization handle rank-two `GroupNormalization`,
+  mixed-precision `BatchNormalization` and single-element scale and zero-point
+  vectors for per-tensor quantization.
 - Truncated tensor buffers discovered during conversion now produce an
   `invalid_model_file` diagnostic naming the tensor.
 
@@ -184,6 +212,7 @@ Initial public release.
   plus a portable `skills/onnx-to-coreai` agent skill.
 - Agent docs: AGENTS.md playbook and llms.txt.
 
+[1.3.0]: https://github.com/devin-lai/coreai-onnx/releases/tag/v1.3.0
 [1.2.1]: https://github.com/devin-lai/coreai-onnx/releases/tag/v1.2.1
 [1.2.0]: https://github.com/devin-lai/coreai-onnx/releases/tag/v1.2.0
 [1.1.2]: https://github.com/devin-lai/coreai-onnx/releases/tag/v1.1.2

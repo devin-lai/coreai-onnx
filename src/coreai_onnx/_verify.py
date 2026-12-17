@@ -3,7 +3,7 @@
 # Use of this source code is governed by a BSD-3-clause license that can
 # be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
-"""Numerical verification of a saved .aimodel against an onnxruntime reference."""
+"""Numerical verification of a Core AI asset against an onnxruntime reference."""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -295,7 +295,7 @@ async def _execute_asset(
     entrypoint: str,
     compute_unit: str | None,
 ) -> dict[str, np.ndarray]:
-    """Load the saved .aimodel and run *entrypoint* once on *inputs*.
+    """Load the saved Core AI asset and run *entrypoint* once on *inputs*.
 
     This is the only step of verification that enters the native Core AI
     runtime. A program the runtime cannot execute on the selected compute unit
@@ -310,16 +310,39 @@ async def _execute_asset(
     inputs; this reuses the conversion-side policy so the two never drift.
     Returns ``{asset_output_name: array}``.
     """
+    # Some native loaders crash on a missing bundle. Surface the filesystem
+    # error (including the path) before entering the runtime.
+    path = Path(aimodel_path)
+    path.stat()
+
     from coreai.authoring import AIModelAsset
     from coreai.runtime import NDArray
 
-    asset = AIModelAsset.load(Path(aimodel_path))
+    options = _specialization_options(compute_unit)
+    if path.suffix.lower() == ".aimodelc":
+        from coreai.runtime import SpecializationOptions
+
+        from ._aot import check_native_asset
+
+        if not SpecializationOptions.is_supported():
+            raise CoreaiOnnxError(
+                "verifying a compiled .aimodelc requires macOS 27+ with the system "
+                "Core AI runtime. On a supported Mac, unset USE_LOCAL_COREAI "
+                "and set USE_OS_COREAI=1 before importing coreai."
+            )
+        check_native_asset(path)
+        # With None the runtime looks for the portable source program, which
+        # a compiled bundle lacks. Explicit defaults select the native loader.
+        if options is None:
+            options = SpecializationOptions.default()
+
+    asset = AIModelAsset.load(path)
     # The runtime feed/output types are NDArray | Image; this feed is all
     # NDArrays and graph outputs are always tensors, hence the cast below.
     feed: dict[str, NDArray | Image] = {
         k: NDArray(narrow_array(v, context=f"input '{k}'")) for k, v in inputs.items()
     }
-    async with asset.executable(_specialization_options(compute_unit)) as ai_model:
+    async with asset.executable(options) as ai_model:
         fn = ai_model.load_function(entrypoint)
         out = await fn(feed)
         return {
@@ -375,7 +398,13 @@ async def verify(
     compute_unit: str | None = None,
     isolate_execution: bool = False,
 ) -> VerifyReport:
-    """Compare a saved .aimodel on disk against an onnxruntime reference run.
+    """Compare a saved .aimodel or .aimodelc against an onnxruntime reference run.
+
+    A compiled ``.aimodelc`` must match the host architecture and support the
+    requested compute settings. Verification never substitutes a portable sibling.
+    For compiled assets, ``isolate_execution=True`` selects the system runtime
+    unless overridden. For in-process use, set ``USE_OS_COREAI=1`` before
+    importing ``coreai`` if your installation defaults to its bundled runtime.
 
     ``rtol``/``atol`` default per output dtype (float16: 1e-2/1e-3, otherwise
     1e-3/1e-4); pass explicit values to override. ``min_psnr`` additionally

@@ -533,19 +533,29 @@ def replace_shrink(
     lambd = float(node_attrs.get("lambd", 0.5))
     bias = float(node_attrs.get("bias", 0.0))
     elem = tensor_type(x).element_type
-    zero = coreai.constant(0, dtype=elem)
-    lambda_val = coreai.constant(lambd, dtype=elem)
-    neg_lambda_val = coreai.constant(-lambd, dtype=elem)
-    bias_val = coreai.constant(bias, dtype=elem)
-    pos = coreai.broadcasting_sub(x, bias_val)
-    neg = coreai.broadcasting_add(x, bias_val)
-    return coreai.broadcasting_where(
-        coreai.broadcasting_greater(x, lambda_val),
+    # ONNX Shrink accepts integer tensors (including unsigned) with float
+    # lambd/bias. Evaluate in float32 whenever thresholds/bias are fractional
+    # or the input is unsigned so lambd/bias are not truncated and -lambd does
+    # not wrap.
+    use_f32 = isinstance(elem, IntegerType) and (
+        elem.is_unsigned or not lambd.is_integer() or not bias.is_integer()
+    )
+    work = coreai.cast(x, np.float32) if use_f32 else x
+    work_elem = tensor_type(work).element_type
+    zero = coreai.constant(0, dtype=work_elem)
+    lambda_val = coreai.constant(lambd, dtype=work_elem)
+    neg_lambda_val = coreai.constant(-lambd, dtype=work_elem)
+    bias_val = coreai.constant(bias, dtype=work_elem)
+    pos = coreai.broadcasting_sub(work, bias_val)
+    neg = coreai.broadcasting_add(work, bias_val)
+    result = coreai.broadcasting_where(
+        coreai.broadcasting_greater(work, lambda_val),
         pos,
         coreai.broadcasting_where(
-            coreai.broadcasting_greater(neg_lambda_val, x), neg, zero
+            coreai.broadcasting_greater(neg_lambda_val, work), neg, zero
         ),
     )
+    return coreai.cast(result, elem) if use_f32 else result
 
 
 # ---------------------------------------------------------------------------

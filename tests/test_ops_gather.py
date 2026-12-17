@@ -539,6 +539,33 @@ async def test_one_hot_out_of_range_gives_off():
     await assert_parity(model, {"idx": idx})
 
 
+async def test_one_hot_float_indices_do_not_truncate():
+    # Fractional float indices must match no integer slot (unlike int32 cast).
+    idx = np.array([-2.0, -1.9, -1.0, -0.5, 0.0, 0.5, 1.0, 1.9, 2.0, 3.0], np.float32)
+    model = single_op_model(
+        "OneHot",
+        {"idx": idx},
+        initializers={
+            "depth": np.array(3.0, dtype=np.float32),
+            "values": np.array([0.0, 1.0], dtype=np.float32),
+        },
+    )
+    await assert_parity(model, {"idx": idx})
+
+
+def test_one_hot_negative_depth_rejected():
+    model = _manual_model(
+        [helper.make_node("OneHot", ["idx", "depth", "values"], ["out0"])],
+        [helper.make_tensor_value_info("idx", TensorProto.INT32, [2])],
+        ["out0"],
+        initializers={
+            "depth": np.array(-1, dtype=np.int64),
+            "values": np.array([0.0, 1.0], dtype=np.float32),
+        },
+    )
+    _assert_conversion_error(model, "non-negative")
+
+
 # ---------------------------------------------------------------------------
 # NonZero  (dynamic output shape)
 # ---------------------------------------------------------------------------
@@ -623,6 +650,20 @@ async def test_compress_axis1_short_condition():
     await assert_parity(model, {"x": x})
 
 
+async def test_compress_long_condition_truncated():
+    # Extra condition entries beyond the axis (or flattened) length are ignored.
+    x = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=np.float32)
+    cond = np.array([True, False, True, True, True], dtype=np.bool_)
+    model = single_op_model(
+        "Compress", {"x": x}, attrs={"axis": 1}, initializers={"cond": cond}
+    )
+    await assert_parity(model, {"x": x})
+
+    flat_cond = np.array([True, False, True, False, False, True, True, True])
+    flat_model = single_op_model("Compress", {"x": x}, initializers={"cond": flat_cond})
+    await assert_parity(flat_model, {"x": x})
+
+
 async def test_compress_no_axis_flattens():
     rng = np.random.default_rng(_seed("compress-flat"))
     x = rng.random((3, 4)).astype(np.float32)
@@ -693,3 +734,24 @@ def test_grid_sample_reflection_padding_unsupported():
         "GridSample", {"x": x, "grid": grid}, attrs={"padding_mode": "reflection"}
     )
     _assert_conversion_error(model, "reflection")
+
+
+@pytest.mark.parametrize("shape", [(1, 1, 3, 3), (1, 1, 4, 4), (1, 1, 1, 1)])
+@pytest.mark.parametrize("align_corners", [0, 1])
+async def test_grid_sample_nearest_zeros_boundaries_and_half_ties(shape, align_corners):
+    # Exact boundary coords (-1.0, +1.0), interior .5 ties (0.0 on even sizes),
+    # and out-of-bounds coords: shifting coords by +1 for zero-padding used to
+    # flip round-half-to-even ties and zero out valid boundary samples.
+    x = np.arange(1, np.prod(shape) + 1, dtype=np.float32).reshape(shape)
+    pts = [-1.5, -1.01, -1.0, -0.99, -0.5, 0.0, 0.5, 0.99, 1.0, 1.01, 1.5]
+    grid = np.array([[[[gx, gy] for gx in pts] for gy in pts]], dtype=np.float32)
+    model = single_op_model(
+        "GridSample",
+        {"x": x, "grid": grid},
+        attrs={
+            "mode": "nearest",
+            "padding_mode": "zeros",
+            "align_corners": align_corners,
+        },
+    )
+    await assert_parity(model, {"x": x, "grid": grid})

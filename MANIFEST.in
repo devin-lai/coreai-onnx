@@ -13,6 +13,8 @@ include llms.txt
 include pyproject.toml
 
 recursive-include docs *.md *.py
+include docs/images/conversion.svg
+include docs/images/Principle.png
 recursive-include skills *.md
 recursive-include tools *.py
 recursive-include tests *.py

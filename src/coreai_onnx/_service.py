@@ -24,9 +24,8 @@ import argparse
 import asyncio
 import math
 import platform
-import shutil
-import tempfile
 from collections.abc import Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
@@ -36,8 +35,19 @@ from google.protobuf.message import DecodeError
 from onnx.checker import ValidationError
 
 from . import _coverage
+from ._aot import (
+    DEFAULT_DEPLOYMENT_VERSION,
+    PLATFORMS,
+    PREFERRED_COMPUTE,
+    REQUIRED_IOS_ARCHITECTURES,
+    AOTPlan,
+    prepare_aot,
+)
+from ._assets import asset_metadata as _asset_metadata
+from ._assets import staged_output
 from ._ir import optimize_program
 from .errors import (
+    AOTError,
     ConversionError,
     CoreaiOnnxError,
     ModelValidationError,
@@ -58,7 +68,7 @@ _PRECISION_FAILED_HINT = (
 )
 
 _PRECISION_ERROR_HINT = (
-    "The .aimodel was written and the conversion is unaffected; only the "
+    "The output was written and the conversion is unaffected; only the "
     "post-conversion check could not complete. If the native runtime aborted "
     "executing the program on the selected compute unit, re-check with "
     "`--compute-unit cpu_only` (the fp32 path) rather than retrying as-is."
@@ -99,18 +109,26 @@ _ERROR_CODES: dict[str, dict[str, str | None]] = {
         "details": "node_name and op_key, when known",
     },
     "compiler_failed": {
-        "meaning": "The Core AI compiler failed to optimize or save the program.",
+        "meaning": "Core AI failed to optimize, serialize or compile the program.",
+        "details": "exception_type and available compiler diagnostics",
+    },
+    "invalid_aot_target": {
+        "meaning": "The AOT output or target selection is invalid or unsupported.",
         "details": "exception_type",
+    },
+    "aot_unavailable": {
+        "meaning": "The required Xcode or Metal Toolchain utility is unavailable.",
+        "details": "exception_type and returncode when available",
     },
     "precision_check_failed": {
         "meaning": "Outputs exceeded tolerance vs ONNX Runtime"
-        " (for convert, the .aimodel was still written).",
+        " (for convert, the output was still written).",
         "details": None,
     },
     "precision_check_error": {
         "meaning": "The precision check could not run (e.g. the Core AI runtime "
-        "aborted executing the .aimodel on the selected compute unit); for "
-        "convert the .aimodel was still written.",
+        "aborted executing the model on the selected compute unit); for "
+        "convert the output was still written.",
         "details": "exception_type",
     },
     "invalid_model_file": {
@@ -128,10 +146,11 @@ _ERROR_CODES: dict[str, dict[str, str | None]] = {
 }
 
 _WARNING_CODES: dict[str, str] = {
+    "aot_gpu_fallback": "The automatic AOT compiler crashed and a clean GPU-preferred retry succeeded for the listed platforms.",
     "onnxruntime_missing": "onnxruntime is not installed; ONNX Runtime "
     "validation and the precision check were skipped.",
     "platform_no_runtime": "The precision check requires macOS 27+ with the "
-    "Core AI runtime and was skipped; the .aimodel was still written.",
+    "Core AI runtime and was skipped; the output was still written.",
     "reference_nonfinite": "The ONNX Runtime reference output contains "
     "non-finite values (the input model itself produces NaN/Inf on the random "
     "probe input); parity at those positions is checked by NaN/Inf mask and "
@@ -153,7 +172,7 @@ _EXIT_CODES: dict[int, str] = {
     0: "Success.",
     1: "Failure: bad model, unsupported ops, conversion or verification failure.",
     2: "Usage error (argparse, on stderr) or platform error.",
-    3: "The .aimodel was written but the precision check failed or could not run.",
+    3: "The output was written but the precision check failed or could not run.",
 }
 
 
@@ -204,6 +223,12 @@ def _warning(code: str, message: str) -> dict:
 def _error_from_exception(exc: Exception) -> dict:
     """Map an exception to a stable structured error. Codes are append-only;
     see docs/cli.md for the contract."""
+    if isinstance(exc, AOTError):
+        return _error(
+            exc.code,
+            str(exc),
+            details={"exception_type": type(exc).__name__, **exc.details},
+        )
     if isinstance(exc, UnsupportedOpError):
         return _error(
             "unsupported_ops",
@@ -399,8 +424,12 @@ def _run_precision_check(
     def _present(*candidates: dict | None) -> list[dict]:
         return [w for w in candidates if w is not None]
 
-    # An explicit unit is the verdict, as asked — no fallback.
-    if args.compute_unit is not None:
+    # A compiled asset's compute configuration is fixed at build time.
+    # Retrying with cpu_only can hide the original error or change the test.
+    if (
+        args.compute_unit is not None
+        or Path(aimodel_path).suffix.lower() == ".aimodelc"
+    ):
         report = _run(args.compute_unit)
         return _PrecisionCheck(
             report,
@@ -450,85 +479,40 @@ def _run_inspect(args: argparse.Namespace) -> _Outcome:
     return _Outcome(exit_code=0 if report.convertible else 1, result=result)
 
 
-def _check_output_path(out_path: Path) -> None:
-    """Allow replacing recognizable bundles only; never follow output symlinks."""
-    if not out_path.exists() and not out_path.is_symlink():
-        return
-    is_bundle = (
-        not out_path.is_symlink()
-        and out_path.is_dir()
-        and (out_path / "metadata.json").is_file()
-        and any(p.is_file() for p in out_path.glob("*.mlirb"))
+def _aot_plan(args: argparse.Namespace, output: Path) -> AOTPlan | None:
+    if not args.aot and output.suffix.lower() != ".aimodelc":
+        if any(
+            value is not None
+            for value in (
+                args.platform,
+                args.architectures,
+                args.min_deployment_version,
+                args.preferred_compute,
+            )
+        ):
+            raise AOTError(
+                "AOT options require --aot -o <directory> or a .aimodelc output.",
+                code="invalid_aot_target",
+            )
+        return None
+    return prepare_aot(
+        output,
+        platform=args.platform,
+        architectures=args.architectures,
+        min_deployment_version=args.min_deployment_version,
+        preferred_compute=args.preferred_compute,
     )
-    if not is_bundle:
-        raise OSError(
-            f"output path '{out_path}' exists and is not an .aimodel bundle; "
-            "refusing to replace it — choose another path or remove it first"
-        )
-
-
-def _save_asset(program, out_path: Path) -> None:
-    """Compile before replacing the previous asset, and roll back on failure.
-
-    Stage beside the destination so the final renames stay on one filesystem.
-    Core AI's save_asset may remove its target before compilation succeeds;
-    it must only receive the staging path, never the user's previous bundle.
-    """
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    workdir = Path(tempfile.mkdtemp(prefix=".coreai_onnx_", dir=out_path.parent))
-    keep_backup = False
-    try:
-        # Fixed internal names cannot collide with user-chosen output names.
-        staged = workdir / "model.aimodel"
-        program.save_asset(staged, metadata=_asset_metadata())
-        _check_output_path(out_path)
-        backup = workdir / "previous"
-        had_previous = out_path.exists()
-        if had_previous:
-            out_path.rename(backup)
-        try:
-            staged.rename(out_path)
-        except BaseException:
-            if had_previous:
-                try:
-                    backup.rename(out_path)
-                except OSError as exc:
-                    keep_backup = True
-                    raise OSError(
-                        f"could not restore previous asset to '{out_path}'; "
-                        f"the original bundle is preserved at '{backup}'"
-                    ) from exc
-            raise
-    finally:
-        if not keep_backup:
-            shutil.rmtree(workdir)
-
-
-# Metadata written into each .aimodel bundle this converter saves.
-_CONVERTER_AUTHOR = "coreai-onnx contributors"
-_CONVERTER_LICENSE = "BSD-3-Clause"
-_CONVERTER_REPO_URL = "https://github.com/devin-lai/coreai-onnx"
-
-
-def _asset_metadata():
-    """Return converter metadata for a saved .aimodel bundle."""
-    from coreai.runtime import AIModelAssetMetadata
-
-    metadata = AIModelAssetMetadata()
-    metadata.author = _CONVERTER_AUTHOR
-    metadata.license = _CONVERTER_LICENSE
-    metadata.model_description = f"Converted with coreai-onnx: {_CONVERTER_REPO_URL}"
-    metadata.set_custom("coreai_onnx.repository", _CONVERTER_REPO_URL)
-    metadata.set_custom("coreai_onnx.license", _CONVERTER_LICENSE)
-    return metadata
 
 
 def _run_convert(args: argparse.Namespace) -> _Outcome:
     from . import convert as _convert
 
+    out_path = Path(args.output)
+
     # Load once: the proto feeds validation, the summary, conversion, and the
     # precision check.
     model = onnx.load(args.model)
+    plan = _aot_plan(args, out_path)
 
     # Optional auto-repair: rewrite known Core AI runtime limitations on the
     # model up front (e.g. promote float16 to float32) so validation, the
@@ -571,31 +555,7 @@ def _run_convert(args: argparse.Namespace) -> _Outcome:
     # failure there is reported as compiler_failed, not conversion_failed.
     program = _convert(model, entrypoint_name=args.name, optimize=False)
 
-    # Step 3: optimize + save. Native Core AI compiler failures are not
-    # CoreaiOnnxError; capture them as a structured error (their message
-    # carries the MLIR diagnostic) instead of letting a binding traceback
-    # reach the terminal.
-    out_path = Path(args.output)
-    _check_output_path(out_path)
-    try:
-        if not args.no_optimize:
-            optimize_program(program)
-        _save_asset(program, out_path)
-    except OSError:
-        raise
-    except Exception as exc:
-        return _Outcome(
-            exit_code=1,
-            warnings=warnings,
-            error=_error(
-                "compiler_failed",
-                f"Core AI compiler failed to optimize/save the program: "
-                f"{type(exc).__name__}: {exc}",
-                details={"exception_type": type(exc).__name__},
-            ),
-        )
-
-    result = {
+    result: dict = {
         "output_path": str(out_path),
         "total_nodes": report.total_nodes,
         "optimized": not args.no_optimize,
@@ -604,16 +564,70 @@ def _run_convert(args: argparse.Namespace) -> _Outcome:
         "precision": None,
     }
 
+    # Step 3: save once. For AOT, keep the same portable program available
+    # for parity even when publishing just one foreign architecture.
+    with ExitStack() as stack:
+        try:
+            if not args.no_optimize:
+                optimize_program(program)
+            if plan is None:
+                with staged_output(out_path, "model.aimodel") as staged:
+                    program.save_asset(staged, metadata=_asset_metadata())
+                portable = out_path
+            else:
+                build, portable = stack.enter_context(
+                    plan.save(program, Path(args.model).stem)
+                )
+                result["aot"] = build.as_dict()
+                result["aot"]["precision_asset"] = "portable"
+                if build.gpu_fallback_platforms:
+                    warnings.append(
+                        _warning(
+                            "aot_gpu_fallback",
+                            "The automatic compiler crashed. Recompilation with "
+                            "--preferred-compute gpu succeeded for "
+                            + ", ".join(build.gpu_fallback_platforms)
+                            + ".",
+                        )
+                    )
+        except (OSError, AOTError):
+            raise
+        except Exception as exc:
+            return _Outcome(
+                exit_code=1,
+                warnings=warnings,
+                error=_error(
+                    "compiler_failed",
+                    f"Core AI compiler failed to optimize/save the program: "
+                    f"{type(exc).__name__}: {exc}",
+                    details={"exception_type": type(exc).__name__},
+                ),
+            )
+
+        if not (do_verify and have_ort):
+            return _Outcome(exit_code=0, result=result, warnings=warnings)
+        return _check_conversion(
+            model, portable, args, inputs, expected, result, warnings
+        )
+
+
+def _check_conversion(
+    model,
+    out_path: Path,
+    args: argparse.Namespace,
+    inputs,
+    expected,
+    result: dict,
+    warnings: list[dict],
+) -> _Outcome:
     # Step 4: precision check (auto). Needs onnxruntime + the macOS Core AI
-    # runtime; skip gracefully off-platform - the .aimodel is already written.
-    if not (do_verify and have_ort):
-        return _Outcome(exit_code=0, result=result, warnings=warnings)
+    # runtime. The output is already on disk.
     if not _coreai_runtime_available():
         warnings.append(
             _warning(
                 "platform_no_runtime",
                 "the precision check requires macOS 27+ with the Core AI "
-                "runtime; skipping (the .aimodel was still written).",
+                "runtime; skipping (the output was still written).",
             )
         )
         return _Outcome(exit_code=0, result=result, warnings=warnings)
@@ -636,7 +650,12 @@ def _run_convert(args: argparse.Namespace) -> _Outcome:
                 "precision_check_error",
                 str(exc),
                 details={"exception_type": type(exc).__name__},
-                hint=_PRECISION_ERROR_HINT,
+                hint=(
+                    "The compiled output was saved. Rerun convert with "
+                    "--compute-unit cpu_only to check the portable source."
+                    if "aot" in result
+                    else _PRECISION_ERROR_HINT
+                ),
             ),
         )
 
@@ -655,7 +674,7 @@ def _run_convert(args: argparse.Namespace) -> _Outcome:
         warnings=warnings,
         error=_error(
             "precision_check_failed",
-            "outputs exceeded tolerance; the .aimodel was still written",
+            "outputs exceeded tolerance; the output was still written",
             hint=_PRECISION_FAILED_HINT,
         ),
     )
@@ -715,6 +734,8 @@ def _describe_actions(parser: argparse.ArgumentParser) -> tuple[list, list]:
         else:
             action_type = action.type
             opt_type = getattr(action_type, "__name__", "str")
+            if action.nargs == "+":
+                opt_type += "[]"
             default = action.default
         options.append(
             {
@@ -788,6 +809,18 @@ def _run_schema(args: argparse.Namespace) -> _Outcome:
         "supported_ops": sorted(supported_ops()),
         "runtime": {
             "convert_platforms": "any",
+            "aot": {
+                "requires": "macOS with Xcode 27+ and the Metal Toolchain",
+                "platforms": list(PLATFORMS),
+                "aliases": {"iPadOS": "iOS"},
+                "required_ios_architectures": list(REQUIRED_IOS_ARCHITECTURES),
+                "architectures": "all supported by the selected toolchain and platform",
+                "preferred_compute": list(PREFERRED_COMPUTE),
+                "min_deployment_version": DEFAULT_DEPLOYMENT_VERSION,
+                "convert_precision_asset": "portable",
+                "native_architecture_lookup": "xcrun swift with the macOS 27+ SDK",
+                "gpu_retry_on_compiler_crash": "only when preferred_compute is omitted",
+            },
             "verify_platforms": "macOS 27+ with the Core AI runtime",
             "onnxruntime_required_for": ["validate", "verify"],
         },
@@ -810,6 +843,7 @@ def _run_verify(args: argparse.Namespace) -> _Outcome:
     # Load outside the precision handler so unreadable and malformed files
     # retain the same io_error/invalid_model_file codes as convert/inspect.
     model = onnx.load(args.model)
+    compiled = Path(args.aimodel).suffix.lower() == ".aimodelc"
     try:
         pc = _run_precision_check(model, args.aimodel, args)
     except OSError:
@@ -821,7 +855,12 @@ def _run_verify(args: argparse.Namespace) -> _Outcome:
                 "precision_check_error",
                 str(exc),
                 details={"exception_type": type(exc).__name__},
-                hint=_PRECISION_ERROR_HINT,
+                hint=(
+                    "Verify a .aimodelc matching this Mac and its compute settings, "
+                    "or check the portable .aimodel."
+                    if compiled
+                    else _PRECISION_ERROR_HINT
+                ),
             ),
         )
 
@@ -840,7 +879,12 @@ def _run_verify(args: argparse.Namespace) -> _Outcome:
         error=_error(
             "precision_check_failed",
             "outputs exceeded tolerance",
-            hint=_PRECISION_FAILED_HINT,
+            hint=(
+                "Compare the portable .aimodel with --compute-unit cpu_only to "
+                "separate conversion error from device-specific differences."
+                if compiled
+                else _PRECISION_FAILED_HINT
+            ),
         ),
     )
 

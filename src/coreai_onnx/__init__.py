@@ -4,7 +4,8 @@
 # be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
 from .__version__ import __version__
-from ._convert import convert
+from ._aot import AOTResult, CompiledAsset
+from ._convert import convert, convert_aot
 from ._coverage import CoverageReport, analyze, coverage_markdown, supported_ops
 from ._verify import (
     OutputReport,
@@ -15,6 +16,7 @@ from ._verify import (
 )
 from .converter import OnnxConverter
 from .errors import (
+    AOTError,
     ConversionError,
     CoreaiOnnxError,
     ModelValidationError,
@@ -22,6 +24,9 @@ from .errors import (
 )
 
 __all__ = [
+    "AOTError",
+    "AOTResult",
+    "CompiledAsset",
     "ConversionError",
     "CoreaiOnnxError",
     "CoverageReport",
@@ -33,6 +38,7 @@ __all__ = [
     "__version__",
     "analyze",
     "convert",
+    "convert_aot",
     "coverage_markdown",
     "generate_inputs",
     "supported_ops",

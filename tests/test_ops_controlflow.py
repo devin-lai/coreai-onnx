@@ -336,3 +336,80 @@ def test_if_mismatched_branch_shapes_rejected():
     converter.add_onnx_model(_make_model(graph))
     with pytest.raises(ConversionError, match="shape"):
         converter.to_coreai()
+
+
+def test_if_omitted_optional_output_converts():
+    import coreai_onnx
+
+    then_g = helper.make_graph(
+        [
+            helper.make_node("Relu", ["x"], ["t0"]),
+            helper.make_node("Neg", ["x"], ["t1"]),
+        ],
+        "then_g",
+        [],
+        [
+            helper.make_tensor_value_info("t0", TensorProto.FLOAT, [2]),
+            helper.make_tensor_value_info("t1", TensorProto.FLOAT, [2]),
+        ],
+    )
+    else_g = helper.make_graph(
+        [
+            helper.make_node("Abs", ["x"], ["e0"]),
+            helper.make_node("Sin", ["x"], ["e1"]),
+        ],
+        "else_g",
+        [],
+        [
+            helper.make_tensor_value_info("e0", TensorProto.FLOAT, [2]),
+            helper.make_tensor_value_info("e1", TensorProto.FLOAT, [2]),
+        ],
+    )
+    graph = helper.make_graph(
+        [
+            helper.make_node(
+                "If", ["cond"], ["", "y1"], then_branch=then_g, else_branch=else_g
+            )
+        ],
+        "test_if_omit_out",
+        [
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [2]),
+            helper.make_tensor_value_info("cond", TensorProto.BOOL, []),
+        ],
+        [helper.make_tensor_value_info("y1", TensorProto.FLOAT, [2])],
+    )
+    program = coreai_onnx.convert(_make_model(graph))
+    assert "coreai.if" in str(program)
+
+
+def test_if_branch_falls_back_when_one_output_lacks_shape():
+    from coreai_onnx._ir import InsertionPoint, Location, Module
+    from coreai_onnx._lowerings._controlflow import replace_if
+    from coreai_onnx.converter import Context, OnnxConverter
+
+    then_g = helper.make_graph(
+        [helper.make_node("Relu", ["x"], ["t_out"])],
+        "then_g",
+        [],
+        [helper.make_tensor_value_info("t_out", TensorProto.FLOAT, None)],
+    )
+    else_g = helper.make_graph(
+        [helper.make_node("Neg", ["x"], ["e_out"])],
+        "else_g",
+        [],
+        [helper.make_tensor_value_info("e_out", TensorProto.FLOAT, [2])],
+    )
+    if_node = helper.make_node(
+        "If", ["cond"], ["y"], then_branch=then_g, else_branch=else_g
+    )
+    conv = OnnxConverter()
+    with Context():
+        mod = Module.create()
+        with InsertionPoint(mod.body):
+            from coreai_onnx._ir import coreai_dialect as coreai
+
+            cond = coreai.constant(np.array(True))
+            x = coreai.constant(np.array([1.0, -2.0], dtype=np.float32))
+            res = replace_if({"cond": cond, "x": x}, if_node, Location.unknown(), conv)
+    assert len(res) == 1
+    assert "2xf32" in str(res[0].type)

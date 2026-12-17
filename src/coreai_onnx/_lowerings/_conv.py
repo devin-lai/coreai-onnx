@@ -567,6 +567,8 @@ def replace_lrn(
     if size is None:
         raise ValueError("LRN: the required 'size' attribute is missing")
     size = int(size)
+    if size < 1:
+        raise ValueError(f"LRN: size must be positive, got {size}")
     alpha = float(node_attrs.get("alpha", 1e-4))
     beta = float(node_attrs.get("beta", 0.75))
     bias = float(node_attrs.get("bias", 1.0))

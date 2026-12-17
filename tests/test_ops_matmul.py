@@ -18,7 +18,6 @@ from .helpers import (
     assert_parity,
     requires_coreai_runtime,
     single_op_model,
-    skip_on_compute_unit,
 )
 
 pytestmark = [pytest.mark.ops, *COREAI_RUNTIME_MARKS, requires_coreai_runtime]
@@ -39,17 +38,7 @@ MATMUL_SHAPES = [
     ((7, 2, 3), (3, 4)),  # rank mismatch: 3-D x 2-D
     ((3,), (3, 4)),  # 1-D x 2-D
     ((2, 3), (3,)),  # 2-D x 1-D
-    pytest.param(
-        (3,),
-        (3,),
-        marks=skip_on_compute_unit(
-            "cpu",
-            "cpu_only",
-            reason="CPU specializer fails to load models with a rank-0 "
-            "(scalar) output — upstream issue; default/GPU/ANE are fine",
-        ),
-        id="dot-1d-1d",
-    ),  # 1-D x 1-D (dot, rank-0 result)
+    pytest.param((3,), (3,), id="dot-1d-1d"),  # 1-D x 1-D (dot, rank-0 result)
 ]
 
 
@@ -74,7 +63,7 @@ async def test_matmul(a_shape, b_shape):
 @pytest.mark.parametrize("dtype", [np.int32, np.int64])
 @pytest.mark.parametrize(
     ("a_shape", "b_shape"),
-    [((2, 3), (3, 4)), ((5, 2, 3), (3, 4))],
+    [((2, 3), (3, 4)), ((5, 2, 3), (3, 4)), ((3,), (3,))],
 )
 async def test_matmul_integer(dtype, a_shape, b_shape):
     # Small index/geometry-style integer matmul (e.g. BEVDet's view transform).
@@ -233,12 +222,23 @@ def test_inverse_large_matrix_rejected():
         converter.to_coreai()
 
 
+def test_inverse_zero_sized_matrix_rejected():
+    x = np.empty((0, 0), dtype=np.float32)
+    model = _inverse_model(x)
+    converter = coreai_onnx.OnnxConverter()
+    converter.add_onnx_model(model)
+    with pytest.raises(ConversionError, match="3x3"):
+        converter.to_coreai()
+
+
 EINSUM_TWO_OPERAND_CASES = [
     ("ij,jk->ik", (2, 3), (3, 4)),
     ("bij,bjk->bik", (5, 2, 3), (5, 3, 4)),
     ("bhqd,bhkd->bhqk", (2, 3, 4, 5), (2, 3, 6, 5)),
     ("bhqk,bhkd->bhqd", (2, 3, 4, 6), (2, 3, 6, 5)),
     ("ij,jk", (2, 3), (3, 4)),  # implicit output -> ik
+    ("i,i->", (3,), (3,)),  # scalar dot product
+    ("ij,jk->ik", (2, 3), (1, 4)),  # broadcast on contracted axis
 ]
 
 
@@ -267,3 +267,18 @@ def test_einsum_diagonal_rejected():
     converter.add_onnx_model(model)
     with pytest.raises(ConversionError, match=r"ii->i"):
         converter.to_coreai()
+
+
+async def test_dot_products_work_on_cpu_only(tmp_path):
+    # 1-D MatMul and Einsum "i,i->" used to lower to batch_matmul(1xK, Kx1) ->
+    # reshape([]), which segfaulted the Core AI CPU specializer.
+    a = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+    b = np.array([4.0, 5.0, 6.0], dtype=np.float32)
+    for op, attrs in [("MatMul", None), ("Einsum", {"equation": "i,i->"})]:
+        model = single_op_model(op, {"a": a, "b": b}, attrs=attrs)
+        path = tmp_path / f"{op.lower()}.aimodel"
+        coreai_onnx.convert(model).save_asset(path)
+        report = await coreai_onnx.verify(
+            model, path, inputs={"a": a, "b": b}, compute_unit="cpu_only"
+        )
+        assert report.passed

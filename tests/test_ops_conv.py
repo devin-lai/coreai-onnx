@@ -650,3 +650,12 @@ async def test_lrn_size5_custom_attrs():
         attrs={"size": 5, "alpha": 2e-4, "beta": 0.6, "bias": 1.5},
     )
     await assert_parity(model, {"x": x}, **TOL)
+
+
+def test_lrn_rejects_nonpositive_size():
+    x = np.ones((1, 2, 2, 2), dtype=np.float32)
+    model = single_op_model("LRN", {"x": x}, attrs={"size": 0})
+    converter = coreai_onnx.OnnxConverter()
+    converter.add_onnx_model(model)
+    with pytest.raises(ConversionError, match="size must be positive"):
+        converter.to_coreai()

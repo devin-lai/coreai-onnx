@@ -13,6 +13,7 @@ abort. One runtime-gated test proves isolation is transparent for a good model.
 """
 
 import json
+import os
 import subprocess
 
 import numpy as np
@@ -48,7 +49,9 @@ def test_interpret_reads_outputs(tmp_path):
     np.savez(tmp_path / "outputs.npz", np.arange(6, dtype=np.float32).reshape(2, 3))
     got = vw._interpret(0, "", tmp_path, ["y"])
     assert list(got) == ["y"]
-    np.testing.assert_array_equal(got["y"], np.arange(6, dtype=np.float32).reshape(2, 3))
+    np.testing.assert_array_equal(
+        got["y"], np.arange(6, dtype=np.float32).reshape(2, 3)
+    )
 
 
 def test_interpret_surfaces_child_handled_error(tmp_path):
@@ -71,31 +74,76 @@ def test_interpret_zero_exit_without_outputs_is_a_crash(tmp_path):
         vw._interpret(0, "", tmp_path, ["y"])
 
 
-def test_run_asset_isolated_maps_signal_death(tmp_path, monkeypatch):
+@pytest.mark.parametrize("suffix", [".aimodel", ".aimodelc"])
+def test_run_asset_isolated_maps_signal_death(tmp_path, monkeypatch, suffix):
     """End-to-end through run_asset_isolated, with the child faked as killed."""
 
     def fake_run(_cmd, **_kw):
         return subprocess.CompletedProcess(_cmd, returncode=-6, stdout="", stderr="x")
 
     monkeypatch.setattr(vw.subprocess, "run", fake_run)
-    with pytest.raises(CoreaiOnnxError, match="aborted"):
+    with pytest.raises(CoreaiOnnxError, match="aborted") as exc:
         vw.run_asset_isolated(
-            tmp_path / "m.aimodel",
+            tmp_path / f"m{suffix}",
             {"x": np.zeros((2, 3), dtype=np.float32)},
             ["y"],
             "main",
             None,
         )
+    message = str(exc.value)
+    assert f"executing the {suffix}" in message
+    assert ("cpu_only" in message) == (suffix == ".aimodel")
 
 
-def test_run_asset_isolated_real_subprocess_reports_bad_asset(tmp_path):
-    """The real worker subprocess runs and reports a structured error for a
-    missing .aimodel (exercises the spawn/IPC path without a real abort)."""
-    with pytest.raises(CoreaiOnnxError):
+@pytest.mark.parametrize(
+    ("suffix", "override"),
+    [
+        (".aimodel", None),
+        (".aimodelc", None),
+        (".aimodelc", "USE_LOCAL_COREAI"),
+        (".aimodelc", "USE_OS_COREAI"),
+    ],
+)
+def test_worker_runtime_selection(monkeypatch, suffix, override):
+    monkeypatch.setattr(vw.sys, "platform", "darwin")
+    monkeypatch.delenv("USE_OS_COREAI", raising=False)
+    monkeypatch.delenv("USE_LOCAL_COREAI", raising=False)
+    if override:
+        monkeypatch.setenv(override, "custom")
+
+    def fake_run(cmd, *, env, **_kw):
+        if suffix == ".aimodelc" and not override:
+            assert env is not None
+            assert env["USE_OS_COREAI"] == "1"
+            assert "USE_OS_COREAI" not in os.environ
+        elif override:
+            effective = os.environ if env is None else env
+            assert effective[override] == "custom"
+            if override != "USE_OS_COREAI":
+                assert "USE_OS_COREAI" not in effective
+        else:
+            assert "USE_OS_COREAI" not in (env or {})
+        return subprocess.CompletedProcess(cmd, returncode=1, stderr="")
+
+    monkeypatch.setattr(vw.subprocess, "run", fake_run)
+    with pytest.raises(CoreaiOnnxError, match="abnormally"):
+        vw.run_asset_isolated(f"m{suffix}", {}, [], "main", None)
+
+
+@pytest.mark.parametrize("suffix", [".aimodel", ".aimodelc"])
+def test_run_asset_isolated_real_subprocess_reports_bad_asset(
+    tmp_path, monkeypatch, suffix
+):
+    """The worker reports the missing path even without PYTHONPATH set."""
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    path = tmp_path / f"does_not_exist{suffix}"
+    with pytest.raises(CoreaiOnnxError, match="FileNotFoundError") as exc:
         vw.run_asset_isolated(
-            tmp_path / "does_not_exist.aimodel",
+            path,
             {"x": np.zeros((2, 3), dtype=np.float32)},
             ["y"],
             "main",
             None,
         )
+    assert f"running the {suffix} raised" in str(exc.value)
+    assert path.name in str(exc.value)
