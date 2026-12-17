@@ -510,6 +510,7 @@ async def test_asset_loader_options(tmp_path, monkeypatch, filename, unit, expec
     monkeypatch.setattr(SpecializationOptions, "cpu_only", lambda: "cpu_only")
 
     path = tmp_path / filename
+    path.mkdir()
     await _execute_asset(str(path), {}, [], "encoder", unit)
     if path.suffix == ".aimodelc":
         preflight.assert_called_once_with(path)
@@ -526,8 +527,10 @@ async def test_compiled_asset_requires_system_runtime(tmp_path, monkeypatch):
     from coreai_onnx._verify import _execute_asset
 
     monkeypatch.setattr(SpecializationOptions, "is_supported", lambda: False)
+    path = tmp_path / "m.aimodelc"
+    path.mkdir()
     with pytest.raises(coreai_onnx.CoreaiOnnxError, match="system Core AI runtime"):
-        await _execute_asset(tmp_path / "m.aimodelc", {}, [], "main", None)
+        await _execute_asset(path, {}, [], "main", None)
 
 
 @coreai_runtime_test

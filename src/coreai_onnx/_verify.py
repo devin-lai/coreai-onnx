@@ -310,10 +310,14 @@ async def _execute_asset(
     inputs; this reuses the conversion-side policy so the two never drift.
     Returns ``{asset_output_name: array}``.
     """
+    # Some native loaders crash on a missing bundle. Surface the filesystem
+    # error (including the path) before entering the runtime.
+    path = Path(aimodel_path)
+    path.stat()
+
     from coreai.authoring import AIModelAsset
     from coreai.runtime import NDArray
 
-    path = Path(aimodel_path)
     options = _specialization_options(compute_unit)
     if path.suffix.lower() == ".aimodelc":
         from coreai.runtime import SpecializationOptions

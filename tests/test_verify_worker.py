@@ -130,15 +130,20 @@ def test_worker_runtime_selection(monkeypatch, suffix, override):
         vw.run_asset_isolated(f"m{suffix}", {}, [], "main", None)
 
 
-def test_run_asset_isolated_real_subprocess_reports_bad_asset(tmp_path, monkeypatch):
-    """The real worker subprocess runs and reports a structured error for a
-    missing .aimodel even without PYTHONPATH set in the environment."""
+@pytest.mark.parametrize("suffix", [".aimodel", ".aimodelc"])
+def test_run_asset_isolated_real_subprocess_reports_bad_asset(
+    tmp_path, monkeypatch, suffix
+):
+    """The worker reports the missing path even without PYTHONPATH set."""
     monkeypatch.delenv("PYTHONPATH", raising=False)
-    with pytest.raises(CoreaiOnnxError, match=r"running the \.aimodel raised"):
+    path = tmp_path / f"does_not_exist{suffix}"
+    with pytest.raises(CoreaiOnnxError, match="FileNotFoundError") as exc:
         vw.run_asset_isolated(
-            tmp_path / "does_not_exist.aimodel",
+            path,
             {"x": np.zeros((2, 3), dtype=np.float32)},
             ["y"],
             "main",
             None,
         )
+    assert f"running the {suffix} raised" in str(exc.value)
+    assert path.name in str(exc.value)

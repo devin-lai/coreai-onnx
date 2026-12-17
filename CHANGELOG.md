@@ -38,6 +38,8 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Verification reports the path of a missing `.aimodel` or `.aimodelc`
+  before calling the native loader, which could crash on a missing bundle.
 - Vector dot products in `MatMul` and `Einsum` avoid a crash in the Core AI
   CPU compiler. `Einsum` also handles broadcasting along contracted axes.
 - Attention fusion recognizes scaled masks on either side of an addition
