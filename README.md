@@ -1,251 +1,182 @@
-# coreai-onnx
+<h1 align="center">coreai-onnx</h1>
 
-[![Lightweight CI](https://github.com/devin-lai/coreai-onnx/actions/workflows/ci.yml/badge.svg)](https://github.com/devin-lai/coreai-onnx/actions/workflows/ci.yml)
-[![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](LICENSE)
-[![Python 3.11-3.14](https://img.shields.io/badge/python-3.11--3.14-blue.svg)](https://www.python.org/downloads/)
-[![PyPI](https://img.shields.io/pypi/v/coreai-onnx?label=pypi&cacheSeconds=300)](https://pypi.org/project/coreai-onnx/)
-[![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
+<p align="center">
+  <strong>Convert ONNX models to Apple Core AI and check their outputs against ONNX Runtime.</strong>
+</p>
 
-**ONNX → Apple Core AI (`.aimodel` and `.aimodelc`) converter for on-device inference.**
+<p align="center">
+  <a href="https://pypi.org/project/coreai-onnx/"><img alt="PyPI version" src="https://img.shields.io/pypi/v/coreai-onnx?label=PyPI&amp;cacheSeconds=300"></a>
+  <a href="https://www.python.org/downloads/"><img alt="Python 3.11–3.14" src="https://img.shields.io/badge/Python-3.11--3.14-3776AB"></a>
+  <a href="https://github.com/devin-lai/coreai-onnx/actions/workflows/ci.yml"><img alt="Cross-platform CI" src="https://github.com/devin-lai/coreai-onnx/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="LICENSE"><img alt="BSD 3-Clause license" src="https://img.shields.io/badge/license-BSD--3--Clause-28766c"></a>
+</p>
 
-Bring ONNX models exported from PyTorch and other ONNX-compatible frameworks
-to Apple's Core AI runtime on Apple silicon. coreai-onnx produces portable
-`.aimodel` bundles and ahead-of-time (AOT) compiled `.aimodelc` bundles.
-It supports **143 built-in ONNX operator lowerings**, graph optimization,
-and numerical verification against ONNX Runtime.
+![Convert model.onnx to a portable model.aimodel, then optionally compile it for a device as model.aimodelc](docs/images/conversion.svg)
 
-Use the **Python API**, **command-line interface (CLI)**, or **Model Context
-Protocol (MCP) server** to inspect operator coverage, convert models, and check
-output precision in your development or AI agent workflow.
+<p align="center">
+  <a href="https://devin-lai.github.io/coreai-onnx/"><strong>Documentation</strong></a> ·
+  <a href="docs/coverage.md">143 built-in operator lowerings</a> ·
+  <a href="docs/aot.md#load-the-model-in-swift">Swift loader</a> ·
+  <a href="docs/mcp.md">MCP server</a> ·
+  <a href="https://github.com/devin-lai/coreai-onnx/releases">Releases</a>
+</p>
 
-[Documentation](https://devin-lai.github.io/coreai-onnx/) ·
-[AOT deployment](docs/aot.md) ·
-[Supported ONNX operators](https://devin-lai.github.io/coreai-onnx/coverage.html) ·
-[MCP server](https://devin-lai.github.io/coreai-onnx/mcp.html) ·
-[PyPI](https://pypi.org/project/coreai-onnx/) ·
-[Releases](https://github.com/devin-lai/coreai-onnx/releases)
+## Convert your first model
 
-## Install
+Start with an ONNX export from PyTorch or another framework. You can create a
+portable `.aimodel` on **macOS, Linux or Windows** with Python 3.11–3.14.
 
 ```bash
-pip install coreai-onnx                    # conversion only
-pip install "coreai-onnx[verify]"          # + numerical verification via onnxruntime
+python -m pip install coreai-onnx
+coreai-onnx inspect model.onnx
+coreai-onnx convert model.onnx -o model.aimodel
 ```
 
-Requires **Python 3.11–3.14**. Portable conversion runs on macOS, Linux, and
-Windows. AOT compilation requires a Mac with Xcode 27+ and the Metal Toolchain.
-Precision verification runs on macOS 27+.
+`inspect` counts the operators in your graph and lists any missing from the
+converter. If an operator is missing, you can [add a custom lowering](docs/custom-lowerings.md)
+or [request support](https://github.com/devin-lai/coreai-onnx/issues/new?template=op_request.yml).
 
-## Quickstart
+<details>
+<summary><strong>Need a sample model?</strong> Create a tiny ONNX graph with Python</summary>
+
+Run this in a fresh directory after installation, then try the `inspect` and
+`convert` commands above. The graph replaces negative values with zero.
+
+```python
+import onnx
+
+model = onnx.parser.parse_model("""
+    <ir_version: 9, opset_import: ["": 18]>
+    demo (float[1,4] x) => (float[1,4] y) {
+        y = Relu(x)
+    }
+""")
+onnx.save(model, "model.onnx")
+```
+
+</details>
+
+## Choose what to ship
+
+| Output | When to use it | Build requirements |
+| --- | --- | --- |
+| `model.aimodel` | A portable model for Core AI devices running OS 27+, including Apple TV and Apple Watch | macOS, Linux or Windows |
+| `model.aimodelc` | One precompiled bundle for a known platform and architecture | Mac with Xcode 27+ and the Metal Toolchain |
+| `build/Model/` | Compiled bundles for multiple targets, a portable fallback and a manifest | Same Mac toolchain |
+
+**New in 1.3.0** · Compile ahead of time to reduce the work Core AI does on
+first load. One command builds every target the toolchain supports for
+iPhone, iPad, Mac and Apple Vision Pro.
+
+```bash
+coreai-onnx convert model.onnx --aot -o build/Model
+```
+
+Use a dedicated output directory. Each build replaces the previous distribution.
+Your app can use `manifest.json` to select a bundle by **platform and architecture**,
+then load the portable model if no bundle matches.
+
+[Select target architectures](docs/aot.md#select-targets) ·
+[Load the model in Swift](docs/aot.md#load-the-model-in-swift)
+
+## Check the outputs
+
+Install the `verify` extra to have `convert` run the source model with ONNX Runtime
+before conversion. On **macOS 27+** with Core AI, it also compares the portable
+model's outputs on the same inputs and reports the error for each output.
+
+```bash
+python -m pip install "coreai-onnx[verify]"
+coreai-onnx verify model.onnx model.aimodel
+```
+
+For example, a MobileNetV3-Small export from torchvision (opset 18, 159 nodes)
+produced this result in one run.
+
+| Output | Max absolute error | Max relative error | PSNR | Result |
+| --- | ---: | ---: | ---: | --- |
+| `400` | 7.7716e-16 | 9.1514e-03 | 136.28 dB | **PASS** |
+
+To check **compiled execution** on this Mac, build a single native bundle
+and pass it directly to `verify`. This runs the compiled model without a CPU
+retry. Test builds for other devices on matching hardware.
+
+```bash
+coreai-onnx convert model.onnx -o model.aimodelc
+coreai-onnx verify model.onnx model.aimodelc
+```
+
+[How verification works](docs/cli.md#the-default-precision-verdict) ·
+[Repair float16 inputs](docs/repair.md) ·
+[Known runtime limitations](CONTRIBUTING.md#known-runtime-quirks)
+
+## Convert in Python
 
 ```python
 from pathlib import Path
 
 import coreai_onnx
 
-program = coreai_onnx.convert("model.onnx", input_names=["x"], output_names=["y"])
+program = coreai_onnx.convert("model.onnx")
 program.save_asset(Path("model.aimodel"))
 ```
 
-`convert()` returns an optimized program. Pass `optimize=False` to inspect the
-IR before optimization.
+`convert()` accepts a path or an in-memory ONNX model and returns an optimized
+program. Call `await coreai_onnx.verify("model.onnx", "model.aimodel")` separately
+to compare outputs. To compile for multiple devices on a Mac, use `convert_aot()`.
 
-Or from the command line:
+```python
+result = coreai_onnx.convert_aot("model.onnx", "build/Model")
+for asset in result.assets:
+    print(asset.platform, asset.architecture, asset.path)
+```
+
+## Automate with the CLI or MCP
+
+Every CLI command accepts `--json`. Check `result.convertible` before converting
+a batch of models and use `error.code` to handle failures in a script.
 
 ```bash
-coreai-onnx inspect model.onnx                     # check coverage before converting
-coreai-onnx convert model.onnx -o model.aimodel    # validates on ONNX Runtime, converts, then reports precision
-coreai-onnx verify  model.onnx model.aimodel       # re-check precision of an existing .aimodel
-coreai-onnx schema  --json                         # machine-readable capability dump
+coreai-onnx inspect model.onnx --json
+coreai-onnx schema --json
 ```
 
-`convert` runs an end-to-end pipeline: it first confirms the model loads and runs
-on ONNX Runtime (and stops with a clear error if it does not), converts and
-optimises it, then prints a precision comparison of the saved `.aimodel` against
-ONNX Runtime. Input validation runs when `onnxruntime` is installed; the
-precision comparison also requires macOS 27+ with the Core AI runtime. Skipped
-steps are reported with a warning.
+For a Model Context Protocol client, install `python -m pip install "coreai-onnx[mcp]"`
+and register `coreai-onnx-mcp` as a stdio server. Its four tools return the
+same JSON structure as the CLI.
 
-A real session on torchvision's MobileNetV3-Small (opset 18):
+[CLI reference](docs/cli.md) · [MCP setup](docs/mcp.md) ·
+[Agent guide](AGENTS.md) · [llms.txt](https://devin-lai.github.io/coreai-onnx/llms.txt)
 
-```text
-$ coreai-onnx inspect mobilenet_v3_small.onnx
-┃ Op                ┃ Count ┃ Status    ┃
-│ Add               │     6 │ supported │
-│ Conv              │    52 │ supported │
-│ Gemm              │     2 │ supported │
-│ GlobalAveragePool │    10 │ supported │
-│ HardSwish         │    19 │ supported │
-│ ...               │       │           │
-Total nodes: 159  |  convertible: yes
+## How conversion works
 
-$ coreai-onnx convert mobilenet_v3_small.onnx -o mobilenet_v3_small.aimodel
-Converted successfully
-  Nodes: 159
-  Output: mobilenet_v3_small.aimodel
-       Precision: ONNX Runtime vs .aimodel
-┃ Output ┃ Max abs error ┃ Max rel error ┃   PSNR ┃ Pass ┃
-│ 400    │    7.7716e-16 │    9.1514e-03 │ 136.28 │ PASS │
-Precision check passed
-```
+The converter infers tensor shapes, folds constants and fuses matching attention,
+GELU and SiLU patterns. It then maps ONNX operators to Core AI operations and
+optimizes the program before saving it. Use `--no-optimize` or `optimize=False`
+to inspect the program before the final optimization pass.
 
-## Compile for Apple devices
+<details>
+<summary>Architecture diagram and test coverage</summary>
 
-```bash
-coreai-onnx convert model.onnx --aot -o build/Model
-```
+The diagram shows the portable conversion path. In current versions the
+converter optimizes the program internally. Ahead-of-time compilation starts
+from the saved portable bundle.
 
-This builds one `.aimodelc` per supported architecture for iPhone, iPad,
-Mac, and Apple Vision Pro. The output directory also contains a portable
-`.aimodel` and a manifest. In Python, call
-`coreai_onnx.convert_aot("model.onnx", "build/Model")`.
+![Portable conversion pipeline from the Python, CLI and MCP entry points through graph rewrites, operator lowering and precision checks](docs/images/Principle.png)
 
-To build a single bundle for this Mac, use `-o model.aimodelc`. Add
-`--platform iOS --architecture h19p` to target a specific iOS architecture.
-Conversion checks precision on the portable model. Run `coreai-onnx verify
-model.onnx model.aimodelc` to test a compatible compiled bundle on your Mac.
-See [AOT deployment](docs/aot.md) for target selection and a Swift loader
-with portable fallback.
+GitHub CI runs lint, bytecode compilation, cross-platform tests and package
+checks. Maintainers run the Apple compiler and runtime tests locally on
+macOS 27+ with Xcode 27+ and the Metal Toolchain. See the
+[testing guide](CONTRIBUTING.md#running-tests) for commands.
 
-## Architecture
+</details>
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/devin-lai/coreai-onnx/main/docs/images/Principle.png" alt="coreai-onnx core architecture schematic: the three entry surfaces over a shared command core, the preprocess-fuse-lower conversion pipeline that emits the .aimodel, and the validation and precision checks that gate it" width="900">
-</p>
+## Contribute
 
-A high-level map of the conversion path: the three entry surfaces (Python API,
-CLI, and MCP server) over a shared command core, the preprocess → fuse → lower
-pipeline that emits the `.aimodel`, and the ONNX Runtime validation and precision
-checks that gate it. See [docs/cli.md](docs/cli.md) for the JSON envelope and the
-frozen error/warning/exit-code contracts.
+[Report a conversion bug](https://github.com/devin-lai/coreai-onnx/issues/new?template=bug_report.yml)
+with a minimal model and the command output, or follow the
+[contributor guide](CONTRIBUTING.md) to add an operator and its parity tests.
 
-## For AI agents
-
-coreai-onnx is built to be driven by agents: every command takes `--json` and
-returns one stable envelope with documented error and exit codes.
-
-- **[AGENTS.md](https://github.com/devin-lai/coreai-onnx/blob/main/AGENTS.md)** — the agent playbook: workflow, error recovery, exit codes.
-- **MCP server** — `pip install "coreai-onnx[mcp]"`, then register `coreai-onnx-mcp` (stdio); tools return the same JSON envelope ([docs](https://devin-lai.github.io/coreai-onnx/mcp.html)).
-- **`coreai-onnx schema --json`** — the full machine-readable capability contract.
-- **[llms.txt](https://devin-lai.github.io/coreai-onnx/llms.txt)** — the llms.txt index, served from the docs site.
-
-## Features
-
-- **143 built-in op lowerings** supported out of the box — elementwise,
-  reductions, matrix math, convolutions, normalisation, quantization, control
-  flow, shape manipulation, and more.
-- **Parity-verified** — every built-in lowering is tested against ONNX Runtime
-  on randomised inputs.
-- **Validated, precision-checked conversion** — `convert` confirms the input
-  model actually runs on ONNX Runtime *before* converting (failing fast with a
-  clear error on a broken model), then reports the precision of the saved
-  `.aimodel` against ONNX Runtime so you see the numerical gap up front.
-- **Automatic attention fusion** — scaled-dot-product attention chains are
-  rewritten into the Core AI `scaled_dot_product_attention` composite, so the
-  on-device GPU compiler runs its fused kernel instead of crashing on the raw
-  `MatMul → Softmax → MatMul` pattern (the cause of Xcode Performance-report
-  failures on transformer/YOLO models).
-- **Automatic activation fusion** — decomposed GELU and SiLU/Swish chains,
-  including chains inside ONNX control-flow branches, are collapsed to fused
-  Core AI primitives for fewer full-tensor kernels and better runtime quality.
-- **Inspect before you convert** — `coreai-onnx inspect` shows op coverage and
-  a node histogram so you know what to expect before running the full conversion.
-- **Custom lowering escape hatch** — register a Python function to lower any
-  op your model needs, including custom-domain ops:
-
-  ```python
-  @converter.register_onnx_lowering("mycompany::MyOp")
-  def lower_my_op(values_map, node, loc):
-      ...
-  ```
-
-- **Portable conversion runs anywhere** — create `.aimodel` bundles on macOS,
-  Linux, or Windows without Apple hardware.
-
-## Runtime requirements
-
-| Task | Platform |
-|------|----------|
-| Convert ONNX → `.aimodel` | Any (macOS, Linux, Windows) |
-| Compile ONNX → `.aimodelc` | Mac with Xcode 27+ and the Metal Toolchain |
-| Execute `.aimodel` | Core AI devices running OS 27+ |
-| Execute `.aimodelc` | Matching iOS/iPadOS, macOS, or visionOS device and deployment version |
-| Verify parity (`verify` subcommand) | macOS 27+ + `onnxruntime` |
-
-## CI scope
-
-Public GitHub CI is intentionally lightweight. GitHub-hosted runners do not
-currently provide the macOS 27 / iOS 27 SDK / Xcode 27 beta environment needed
-to validate Apple Core AI compiler/runtime behavior, so the CI badge covers only
-cross-platform safety checks:
-
-```bash
-ruff check .
-python -m compileall src tests
-pytest -m "not apple and not integration"
-python -m build
-twine check dist/*
-```
-
-Hosted CI does not run real Core AI conversion, GPU compilation, `.aimodel`
-generation, or Apple SDK integration tests. Full Core AI conversion and runtime
-validation must be run locally on macOS 27 + Xcode 27 beta.
-
-## Ecosystem
-
-| Package | Role |
-|---------|------|
-| **coreai-onnx** | Convert ONNX models to `.aimodel` or `.aimodelc` (this package) |
-| coreai-torch | Export PyTorch models directly to Core AI via `torch.export` |
-| coreai-opt | Post-conversion optimisation passes (quantisation, pruning) |
-| coreai-models | Pre-converted `.aimodel` hub for common model families |
-
-## Documentation
-
-Full documentation including the [supported ops table](https://devin-lai.github.io/coreai-onnx/coverage.html)
-and [custom lowering guide](https://devin-lai.github.io/coreai-onnx/custom-lowerings.html)
-is published at **https://devin-lai.github.io/coreai-onnx/**.
-
-## Known limitations
-
-The Core AI runtime has a few confirmed quirks. See
-[CONTRIBUTING.md — Known runtime quirks](CONTRIBUTING.md#known-runtime-quirks) for
-the current list, which includes:
-
-- Float16 graph inputs trigger a runtime crash (cast at the boundary as a workaround).
-- Multi-output `If` branches hang at runtime; single-output `If` works.
-
-## Versioning and CoreAI compatibility
-
-coreai-onnx depends on `coreai-core>=1.0.0b2,<2`. Public GitHub CI validates the
-linting, packaging, bytecode-compilation, and pure-Python test surface only.
-Release validation against the supported Core AI environment is performed
-locally on macOS 27 + Xcode 27 beta. The CLI JSON envelope
-(`schema_version: 1`), error/warning codes, and exit codes are a frozen,
-append-only contract — see [docs/cli.md](docs/cli.md).
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for dev setup, the op-lowering workflow,
-and the PR checklist.
-
-- [Request an ONNX operator](https://github.com/devin-lai/coreai-onnx/issues/new?template=op_request.yml) — include the op, opset, and model use case.
-- [Report a conversion or verification bug](https://github.com/devin-lai/coreai-onnx/issues/new?template=bug_report.yml) — include a minimal model and the command output.
-- [Add a custom lowering](https://devin-lai.github.io/coreai-onnx/custom-lowerings.html) — extend coverage for the operators your model needs.
-
-## Attribution
-
-coreai-onnx is free to use — including in commercial and closed-source products
-— under the [BSD-3-Clause license](LICENSE). In return, please give credit:
-clearly attribute the project and cite its source wherever you build on it — in
-applications, research, derived tools, and automated or agent workflows alike:
-
-> coreai-onnx — https://github.com/devin-lai/coreai-onnx
-
-And if coreai-onnx is useful to you, please ⭐ **[star the
-repository](https://github.com/devin-lai/coreai-onnx)** — real stars from real
-users are what help other people discover the project.
-
-## License
-
-BSD-3-Clause. See [LICENSE](LICENSE).
+You can use coreai-onnx commercially under the [BSD 3-Clause license](LICENSE).
+If you build on it, please [cite the project](CITATION.cff) and link to
+[devin-lai/coreai-onnx](https://github.com/devin-lai/coreai-onnx).
