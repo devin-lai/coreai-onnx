@@ -91,16 +91,26 @@ def replace_batch_normalization(
     # Canonical y = x*A + B (A = scale*rsqrt(var+eps), B = b - mean*A): two
     # full-tensor ops instead of four, and the conv -> mul(const) -> add(const)
     # form is what the compiler's FuseConvAndScalingOp folds into conv weights.
+    x_elem = tensor_type(x).element_type
     a: Value
     bias: Value
     sc, bc, mc, vc = (_const_array(v) for v in (scale, b, mean, var))
     if sc is not None and bc is not None and mc is not None and vc is not None:
         s64, b64, m64, v64 = (c.astype(np.float64) for c in (sc, bc, mc, vc))
         a64 = s64 / np.sqrt(v64 + eps)
-        a = coreai.constant(a64.astype(sc.dtype))
-        bias = coreai.constant((b64 - m64 * a64).astype(bc.dtype))
+        a_f32 = coreai.constant(a64.astype(np.float32))
+        b_f32 = coreai.constant((b64 - m64 * a64).astype(np.float32))
+        a = a_f32 if F32Type.isinstance(x_elem) else coreai.cast(a_f32, x_elem)
+        bias = b_f32 if F32Type.isinstance(x_elem) else coreai.cast(b_f32, x_elem)
     else:
-        eps_c = coreai.constant(eps, dtype=tensor_type(x).element_type)
+
+        def _match_x(v: Value) -> Value:
+            return (
+                v if tensor_type(v).element_type == x_elem else coreai.cast(v, x_elem)
+            )
+
+        scale, b, mean, var = (_match_x(v) for v in (scale, b, mean, var))
+        eps_c = coreai.constant(eps, dtype=x_elem)
         a = coreai.broadcasting_mul(
             scale, coreai.rsqrt(coreai.broadcasting_add(var, eps_c))
         )
@@ -157,9 +167,9 @@ def replace_group_normalization(
     groups = node_attrs["num_groups"]
     eps = node_attrs.get("epsilon", 1e-5)
     rank = tensor_type(x).rank
-    if rank < 3:
+    if rank < 2:
         raise ValueError(
-            "GroupNormalization: input must be at least rank 3 (N, C, spatial...)"
+            "GroupNormalization: input must be at least rank 2 (N, C, ...)"
         )
     channels = tensor_type(x).shape[1]
     if channels < 0:

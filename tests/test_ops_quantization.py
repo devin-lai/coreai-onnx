@@ -394,3 +394,61 @@ async def test_qlinear_conv_int8_parity():
         bias=np.array([0, 2], dtype=np.int32),
     )
     await assert_parity(model, {"x": x})
+
+
+@requires_coreai_runtime
+async def test_quantize_dequantize_singleton_1d_per_tensor_parity():
+    # ONNX permits 1-element 1-D scale/zero_point for per-tensor quantization.
+    x = np.array([[0.0, 1.0, 2.0], [3.0, 4.0, 5.0]], dtype=np.float32)
+    q_model = _quantize_model(
+        scale=np.array([0.5], dtype=np.float32),
+        zero_point=np.array([0], dtype=np.uint8),
+    )
+    await assert_parity(q_model, {"x": x})
+
+    xq = np.array([[0, 2, 4], [6, 8, 10]], dtype=np.uint8)
+    dq_model = _dequantize_model(
+        x_dtype=TensorProto.UINT8,
+        scale=np.array([0.5], dtype=np.float32),
+        zero_point=np.array([0], dtype=np.uint8),
+    )
+    await assert_parity(dq_model, {"x": xq})
+
+
+@pytest.mark.ir
+def test_quantize_linear_rejects_mismatched_per_axis_length():
+    model = _quantize_model(
+        scale=np.array([0.5, 0.25], dtype=np.float32),
+        zero_point=np.array([0, 0], dtype=np.uint8),
+        attrs={"axis": 1},
+        shape=(2, 3),
+    )
+    with pytest.raises(ConversionError, match="does not match"):
+        coreai_onnx.convert(model)
+
+
+@requires_coreai_runtime
+async def test_qlinear_ops_accept_singleton_1d_per_tensor_params():
+    a = np.array([[1, 2, 3], [4, 5, 6]], dtype=np.uint8)
+    b = np.array([[1, 2], [3, 4], [5, 6]], dtype=np.uint8)
+    mm_model = _qlinear_matmul_model(
+        a_scale=np.array([0.5], dtype=np.float32),
+        a_zero_point=np.array([1], dtype=np.uint8),
+        b_scale=np.array([0.25], dtype=np.float32),
+        b_zero_point=np.array([2], dtype=np.uint8),
+        y_scale=np.array([0.125], dtype=np.float32),
+        y_zero_point=np.array([10], dtype=np.uint8),
+    )
+    await assert_parity(mm_model, {"a": a, "b": b})
+
+    x = np.array([[[[3, 5, 7], [9, 11, 13], [15, 17, 19]]]], dtype=np.uint8)
+    conv_model = _qlinear_conv_model(
+        x_scale=np.array([0.25], dtype=np.float32),
+        x_zero_point=np.array([3], dtype=np.uint8),
+        w_scale=np.array([0.5], dtype=np.float32),
+        w_zero_point=np.array([2], dtype=np.uint8),
+        y_scale=np.array([0.125], dtype=np.float32),
+        y_zero_point=np.array([7], dtype=np.uint8),
+        bias=np.array([1, -2], dtype=np.int32),
+    )
+    await assert_parity(conv_model, {"x": x})

@@ -64,7 +64,12 @@ def replace_if(
     result_types = []
     for then_vi, else_vi in zip(then_g.output, else_g.output, strict=True):
         then_tt, else_tt = then_vi.type.tensor_type, else_vi.type.tensor_type
-        vi = then_vi if then_tt.elem_type else else_vi
+        if then_tt.elem_type and then_tt.HasField("shape"):
+            vi = then_vi
+        elif else_tt.elem_type and else_tt.HasField("shape"):
+            vi = else_vi
+        else:
+            vi = then_vi if then_tt.elem_type else else_vi
         if not vi.type.tensor_type.elem_type:
             raise ValueError(
                 f"If: branch output '{then_vi.name}' has no type information; "
@@ -76,20 +81,21 @@ def replace_if(
                     f"If: branch output '{then_vi.name}' element type differs "
                     "between then/else branches"
                 )
-            then_dims = [
-                d.dim_value if d.HasField("dim_value") else None
-                for d in then_tt.shape.dim
-            ]
-            else_dims = [
-                d.dim_value if d.HasField("dim_value") else None
-                for d in else_tt.shape.dim
-            ]
-            if then_dims != else_dims:
-                raise ValueError(
-                    f"If: branch output '{then_vi.name}' shapes differ between "
-                    f"branches ({then_dims} vs {else_dims}); coreai.if requires "
-                    "matching static branch output shapes"
-                )
+            if then_tt.HasField("shape") and else_tt.HasField("shape"):
+                then_dims = [
+                    d.dim_value if d.HasField("dim_value") else None
+                    for d in then_tt.shape.dim
+                ]
+                else_dims = [
+                    d.dim_value if d.HasField("dim_value") else None
+                    for d in else_tt.shape.dim
+                ]
+                if then_dims != else_dims:
+                    raise ValueError(
+                        f"If: branch output '{then_vi.name}' shapes differ between "
+                        f"branches ({then_dims} vs {else_dims}); coreai.if requires "
+                        "matching static branch output shapes"
+                    )
         if not vi.type.tensor_type.HasField("shape"):
             # No shape field means unknown rank, not rank 0.
             raise ValueError(
@@ -118,7 +124,8 @@ def replace_if(
                 yielded.append(branch_values[out.name])
             coreai.yield_(yielded)
 
-    return [if_results] if isinstance(if_results, Value) else list(if_results)
+    all_results = [if_results] if isinstance(if_results, Value) else list(if_results)
+    return [all_results[i] for i, name in enumerate(node.output) if name]
 
 
 REGISTRY: dict[str, Callable[..., Any]] = {

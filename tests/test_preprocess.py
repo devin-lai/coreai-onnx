@@ -1172,3 +1172,35 @@ def test_preprocess_handles_over_2gib_model():
     m = fuse_attention(m)  # second infer_shapes call site, same ceiling
     assert {i.name for i in m.graph.initializer} >= {"w0", "w1"}
     assert [n.op_type for n in m.graph.node] == ["Mul", "Add", "Softmax"]
+
+
+def test_group_norm_opset18_upgrade_preserves_shared_initializer():
+    """Expanding opset 18-20 GroupNormalization scale/bias must not mutate an
+    initializer shared with other consumers (or another GroupNorm channel count)."""
+    g = helper.make_graph(
+        [
+            helper.make_node(
+                "GroupNormalization", ["x", "s", "b"], ["y1"], num_groups=2
+            ),
+            helper.make_node("Identity", ["s"], ["y2"]),
+        ],
+        "g",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4, 2, 2])],
+        [
+            helper.make_tensor_value_info("y1", TensorProto.FLOAT, [1, 4, 2, 2]),
+            helper.make_tensor_value_info("y2", TensorProto.FLOAT, [2]),
+        ],
+        initializer=[
+            numpy_helper.from_array(np.array([1.0, 2.0], np.float32), "s"),
+            numpy_helper.from_array(np.array([0.0, 0.5], np.float32), "b"),
+        ],
+    )
+    m = helper.make_model(g, opset_imports=[helper.make_opsetid("", 18)], ir_version=8)
+    m = preprocess(m)
+    inits = {i.name: numpy_helper.to_array(i) for i in m.graph.initializer}
+    # Original 's' stays length 2 for y2; GroupNormalization gets an expanded clone.
+    np.testing.assert_array_equal(inits["s"], [1.0, 2.0])
+    gn = next(n for n in m.graph.node if n.op_type == "GroupNormalization")
+    assert gn.input[1] != "s"
+    np.testing.assert_array_equal(inits[gn.input[1]], [1.0, 1.0, 2.0, 2.0])
+    np.testing.assert_array_equal(inits[gn.input[2]], [0.0, 0.0, 0.5, 0.5])

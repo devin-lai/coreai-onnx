@@ -55,6 +55,14 @@ def _matmul_values(a: Value, b: Value, op_name: str = "MatMul") -> Value:
     ra, rb = tensor_type(a).rank, tensor_type(b).rank
     if ra < 1 or rb < 1:
         raise ValueError(f"{op_name}: operands must have rank >= 1")
+    if ra == 1 and rb == 1:
+        # 1-D x 1-D dot product: broadcasting_batch_matmul(1xK, Kx1) followed by
+        # reshape([]) segfaults Core AI's CPU specializer, whereas
+        # reduce_sum(a * b) -> shrink_dims runs on every compute unit.
+        out = coreai.shrink_dims(
+            coreai.reduce_sum(coreai.broadcasting_mul(a, b), [0]), [0]
+        )
+        return coreai.cast(out, elem) if integral else out
     if ra == 1:
         a = coreai.expand_dims(a, [0])  # (k,) -> (1, k)
     if rb == 1:
@@ -191,11 +199,40 @@ def _einsum_two_operands(
     a = _maybe_transpose(a, [t1.index(c) for c in batch + free1 + contract])
     b = _maybe_transpose(b, [t2.index(c) for c in batch + contract + free2])
 
+    nb = len(batch)
+    a_shape = list(tensor_type(a).shape)
+    b_shape = list(tensor_type(b).shape)
+    c_dims_a = a_shape[nb + len(free1) :]
+    c_dims_b = b_shape[nb : nb + len(contract)]
+    if c_dims_a != c_dims_b and all(d >= 0 for d in a_shape + b_shape):
+        c_dims = list(np.broadcast_shapes(tuple(c_dims_a), tuple(c_dims_b)))
+        if c_dims_a != c_dims:
+            a = coreai.broadcast_to(
+                a, np.array([*a_shape[: nb + len(free1)], *c_dims], dtype=np.uint32)
+            )
+        if c_dims_b != c_dims:
+            b = coreai.broadcast_to(
+                b,
+                np.array(
+                    [*b_shape[:nb], *c_dims, *b_shape[nb + len(contract) :]],
+                    dtype=np.uint32,
+                ),
+            )
+
+    if not batch and not free1 and not free2 and contract:
+        # Full scalar inner product: avoid batch_matmul(1xC, Cx1) -> reshape([]),
+        # which segfaults Core AI's CPU specializer.
+        c_size = math.prod(_static_dims(a, equation))
+        a_flat = coreai.reshape(a, [c_size])
+        b_flat = coreai.reshape(b, [c_size])
+        return coreai.shrink_dims(
+            coreai.reduce_sum(coreai.broadcasting_mul(a_flat, b_flat), [0]), [0]
+        )
+
     if len(free1) == 1 and len(contract) == 1 and len(free2) == 1:
         mm = coreai.broadcasting_batch_matmul(a, b)
     else:
         # Merge multi-label (or empty) free/contract groups into single dims.
-        nb = len(batch)
         a_dims = _static_dims(a, equation)
         b_dims = _static_dims(b, equation)
         f1_dims, c_dims = a_dims[nb : nb + len(free1)], a_dims[nb + len(free1) :]
@@ -284,7 +321,7 @@ def replace_inverse(
     if any(d < 0 for d in shape):
         raise ValueError(f"Inverse: input must have a static shape, got {shape}")
     n = shape[-1]
-    if n > 3:
+    if n < 1 or n > 3:
         raise ValueError(
             f"Inverse: only matrices up to 3x3 are supported (closed-form "
             f"adjugate), got {n}x{n}"

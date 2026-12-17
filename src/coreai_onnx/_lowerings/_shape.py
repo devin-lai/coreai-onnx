@@ -21,7 +21,7 @@ from .._ir import (
     tensor_type,
 )
 from .._ir import coreai_dialect as coreai
-from .._type_mapping import coreai_type_from_onnx_dtype
+from .._type_mapping import coreai_type_from_onnx_dtype, narrow_array
 from .._utils import attrs, normalize_axis, operand, operands
 from ._common import _INT32_MAX, _cast, _const_array, _require_const
 
@@ -67,43 +67,43 @@ def replace_reshape(
     x, shape_v = operands(values_map, node, [0, 1])
     allowzero = attrs(node).get("allowzero", 0)
     arr = _const_array(shape_v)
-    if arr is None:
-        # Dynamic target shape: coreai.reshape infers static dims where it can.
-        rank = tensor_type(x).rank
-        n = tensor_type(shape_v).shape[0]
-        if not allowzero and rank > 0 and n > 0:
-            # ONNX (allowzero=0): a 0 in the runtime shape copies the input
-            # dim. Only positions < rank can be copied; a 0 beyond the input
-            # rank is invalid ONNX, so those positions pad with -1.
-            in_shape = coreai.cast(coreai.get_shape(x), np.int32)
-            if n > rank:
-                in_shape = coreai.concat(
-                    0, [in_shape, coreai.constant(np.full(n - rank, -1, np.int32))]
-                )
-            elif n < rank:
-                in_shape = coreai.slice_(in_shape, [0], [n], [1])
-            is_zero = coreai.broadcasting_equal(
-                shape_v, coreai.constant(0, dtype=np.int32)
+    if arr is not None:
+        dims = [int(d) for d in arr.reshape(-1)]
+        if allowzero and any(d == 0 for d in dims):
+            raise ValueError(
+                "Reshape: allowzero=1 with a 0-size output dimension is not supported"
             )
-            shape_v = coreai.broadcasting_where(is_zero, in_shape, shape_v)
-        return coreai.reshape(x, shape_v)
-    dims = [int(d) for d in arr.reshape(-1)]
-    if allowzero and any(d == 0 for d in dims):
-        raise ValueError(
-            "Reshape: allowzero=1 with a 0-size output dimension is not supported"
-        )
-    if not allowzero:
-        for i, d in enumerate(dims):
-            if d == 0:
-                in_dim = tensor_type(x).shape[i]
-                if in_dim < 0:
-                    raise ValueError(
-                        "Reshape: target dim 0 copies a dynamic input dimension"
-                    )
-                dims[i] = in_dim
-    # coreai.reshape resolves a single -1 (statically when the input shape is
-    # known, otherwise via ReshapeOp's own inference).
-    return coreai.reshape(x, dims)
+        static_ok = True
+        if not allowzero:
+            x_shape = tensor_type(x).shape
+            for i, d in enumerate(dims):
+                if d == 0:
+                    if i >= len(x_shape) or x_shape[i] < 0:
+                        static_ok = False
+                        break
+                    dims[i] = x_shape[i]
+        if static_ok:
+            # coreai.reshape resolves a single -1 (statically when the input
+            # shape is known, otherwise via ReshapeOp's own inference).
+            return coreai.reshape(x, dims)
+    # Dynamic target shape, or a constant 0 copying a dynamic input dim:
+    # resolve 0 entries from get_shape(x) at runtime.
+    rank = tensor_type(x).rank
+    n = tensor_type(shape_v).shape[0]
+    if not allowzero and rank > 0 and n > 0:
+        # ONNX (allowzero=0): a 0 in the runtime shape copies the input
+        # dim. Only positions < rank can be copied; a 0 beyond the input
+        # rank is invalid ONNX, so those positions pad with -1.
+        in_shape = coreai.cast(coreai.get_shape(x), np.int32)
+        if n > rank:
+            in_shape = coreai.concat(
+                0, [in_shape, coreai.constant(np.full(n - rank, -1, np.int32))]
+            )
+        elif n < rank:
+            in_shape = coreai.slice_(in_shape, [0], [n], [1])
+        is_zero = coreai.broadcasting_equal(shape_v, coreai.constant(0, dtype=np.int32))
+        shape_v = coreai.broadcasting_where(is_zero, in_shape, shape_v)
+    return coreai.reshape(x, shape_v)
 
 
 # ---------------------------------------------------------------------------
@@ -296,13 +296,14 @@ def replace_split(
     axis = normalize_axis(node_attrs.get("axis", 0), tensor_type(x).rank)
     split_v = operand(values_map, node, 1)
     if split_v is not None:
-        sections = (
-            _require_const(split_v, "Split", "'split' sizes")
-            .reshape(-1)
-            .astype(np.uint32)
-        )
+        raw = _require_const(split_v, "Split", "'split' sizes").reshape(-1)
+        if (raw < 0).any():
+            raise ValueError(f"Split: section sizes must be non-negative, got {raw}")
+        sections = raw.astype(np.uint32)
     else:
-        num = node_attrs.get("num_outputs", len([o for o in node.output if o]))
+        num = int(node_attrs.get("num_outputs", len(node.output)))
+        if num <= 0:
+            raise ValueError(f"Split: num_outputs must be positive, got {num}")
         dim = tensor_type(x).shape[axis]
         if dim < 0:
             raise ValueError("Split: equal split requires a static split dimension")
@@ -322,9 +323,8 @@ def replace_split(
             )
         sections = np.array([chunk] * (num - 1) + [dim - chunk * (num - 1)], np.uint32)
     results = coreai.split(x, sections, np.int32(axis))
-    if isinstance(results, Value):
-        return [results]  # single-output split folds to identity
-    return list(results)
+    all_results = [results] if isinstance(results, Value) else list(results)
+    return [all_results[i] for i, name in enumerate(node.output) if name]
 
 
 # ---------------------------------------------------------------------------
@@ -871,11 +871,19 @@ def replace_constant(
     if "value_float" in node_attrs:
         return coreai.constant(np.array(node_attrs["value_float"], dtype=np.float32))
     if "value_int" in node_attrs:
-        return coreai.constant(np.array(node_attrs["value_int"], dtype=np.int32))
+        arr = narrow_array(
+            np.array(node_attrs["value_int"], dtype=np.int64),
+            context="Constant 'value_int'",
+        )
+        return coreai.constant(arr)
     if "value_floats" in node_attrs:
         return coreai.constant(np.array(node_attrs["value_floats"], dtype=np.float32))
     if "value_ints" in node_attrs:
-        return coreai.constant(np.array(node_attrs["value_ints"], dtype=np.int32))
+        arr = narrow_array(
+            np.array(node_attrs["value_ints"], dtype=np.int64),
+            context="Constant 'value_ints'",
+        )
+        return coreai.constant(arr)
     raise ValueError(
         "Constant: only value/value_float/value_int/value_floats/value_ints "
         "attributes are supported"

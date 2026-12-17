@@ -12,11 +12,11 @@ from typing import Any
 import numpy as np
 import onnx
 
-from .._ir import Attribute, F32Type, Location, Value, tensor_type
+from .._ir import Attribute, F32Type, FloatType, Location, Value, tensor_type
 from .._ir import coreai_dialect as coreai
 from .._type_mapping import coreai_type_from_onnx_dtype
 from .._utils import attrs, normalize_axis, operands
-from ._common import _const_array, _require_const
+from ._common import _cmp_operand, _const_array, _require_const
 
 # ---------------------------------------------------------------------------
 # Gather / Scatter family + indexing ops
@@ -212,18 +212,30 @@ def replace_one_hot(
 ) -> Value:
     idx_v, depth_v, values_v = operands(values_map, node, [0, 1, 2])
     depth = int(_require_const(depth_v, "OneHot", "'depth' input").reshape(-1)[0])
+    if depth < 0:
+        raise ValueError(f"OneHot: depth must be non-negative, got {depth}")
     rank = tensor_type(idx_v).rank
     axis = normalize_axis(attrs(node).get("axis", -1), rank + 1)
     # Negative indices wrap once (idx + depth); anything still out of
     # [0, depth) never matches the iota and yields the off value, per spec.
-    idx = coreai.cast(idx_v, np.int32)
-    neg = coreai.broadcasting_greater(coreai.constant(0, dtype=np.int32), idx)
-    wrapped = coreai.broadcasting_add(idx, coreai.constant(depth, dtype=np.int32))
-    idx = coreai.broadcasting_where(neg, wrapped, idx)
-    mask = coreai.broadcasting_equal(
-        coreai.expand_dims(idx, [rank]),
-        coreai.constant(np.arange(depth, dtype=np.int32)),
-    )
+    # Floating-point indices are matched without truncation so fractional
+    # values match no integer slot (matching ONNX Runtime / ReferenceEvaluator).
+    if isinstance(tensor_type(idx_v).element_type, FloatType):
+        idx = _cmp_operand(idx_v)
+        cmp_elem = tensor_type(idx).element_type
+        neg = coreai.broadcasting_greater(coreai.constant(0, dtype=cmp_elem), idx)
+        wrapped = coreai.broadcasting_add(
+            idx, coreai.constant(float(depth), dtype=cmp_elem)
+        )
+        idx = coreai.broadcasting_where(neg, wrapped, idx)
+        iota = coreai.constant(np.arange(depth, dtype=np.float32))
+    else:
+        idx = coreai.cast(idx_v, np.int32)
+        neg = coreai.broadcasting_greater(coreai.constant(0, dtype=np.int32), idx)
+        wrapped = coreai.broadcasting_add(idx, coreai.constant(depth, dtype=np.int32))
+        idx = coreai.broadcasting_where(neg, wrapped, idx)
+        iota = coreai.constant(np.arange(depth, dtype=np.int32))
+    mask = coreai.broadcasting_equal(coreai.expand_dims(idx, [rank]), iota)
     off = coreai.shrink_dims(coreai.slice_(values_v, [0], [1], [1]), [0])
     on = coreai.shrink_dims(coreai.slice_(values_v, [1], [2], [1]), [0])
     out = coreai.broadcasting_where(mask, on, off)
@@ -276,13 +288,20 @@ def replace_compress(
             "Compress: 'condition' must be a compile-time constant "
             "(a runtime condition implies a dynamic output shape)"
         )
-    idx = np.nonzero(cond.reshape(-1).astype(bool))[0].astype(np.int32)
+    cond_1d = cond.reshape(-1).astype(bool)
     axis_attr = attrs(node).get("axis")
     if axis_attr is None:
+        shape = tensor_type(x).shape
+        if all(d >= 0 for d in shape):
+            cond_1d = cond_1d[: math.prod(shape)]
         x = coreai.reshape(x, [-1])
         axis = 0
     else:
         axis = normalize_axis(axis_attr, tensor_type(x).rank)
+        dim = tensor_type(x).shape[axis]
+        if dim >= 0:
+            cond_1d = cond_1d[:dim]
+    idx = np.nonzero(cond_1d)[0].astype(np.int32)
     return _take(x, coreai.constant(idx), axis)
 
 
@@ -351,11 +370,16 @@ def replace_grid_sample(
         else coreai.cast(grid, np.float32)
     )
 
-    # 'zeros' padding pads one zero pixel per spatial edge *per batch* (below):
-    # padding the whole [N, C, H, W] field at once materializes an N*C*H*W
-    # tensor that overflows the GPU's MTLBuffer-aliasing limit for ROI-pooling
-    # batches (e.g. detectron2's 200x1024x50x50). shift moves coords past it.
-    shift = 1.0 if padding_mode == "zeros" else 0.0
+    # For linear mode with 'zeros' padding, pad one zero pixel per spatial edge
+    # *per batch* (below) so clamping reproduces the partial-weight border band
+    # without materializing an N*C*H*W padded buffer (which overflows Metal's
+    # MTLBuffer-aliasing limit for large ROI-pooling batches).
+    # For nearest mode, shifting coordinates by +1 would flip odd/even .5 ties
+    # under round-half-to-even and map boundary ties (e.g. -0.5 -> +0.5 -> 0)
+    # onto the zero border; sample unpadded and mask rounded out-of-bounds
+    # coordinates to 0 instead.
+    pad_zeros = padding_mode == "zeros" and interp == "linear"
+    shift = 1.0 if pad_zeros else 0.0
 
     def denorm(comp: Value, size: int) -> Value:
         # grid value g in [-1, 1] -> absolute input-pixel index (+shift for pad).
@@ -390,7 +414,7 @@ def replace_grid_sample(
             coreai.slice_(xf, [n, 0, 0, 0], [n + 1, c, in_h, in_w], [1, 1, 1, 1]),
             [0],
         )
-        if padding_mode == "zeros":
+        if pad_zeros:
             # [b0,e0,b1,e1,b2,e2] for rank 3: 1px on H (dim 1) and W (dim 2).
             field = coreai.pad(
                 field,
@@ -418,6 +442,26 @@ def replace_grid_sample(
 
     batches = [sample_batch(n) for n in range(nb)]
     out = batches[0] if nb == 1 else coreai.concat(0, batches)
+    if padding_mode == "zeros" and interp == "nearest_neighbor":
+        ix = coreai.round_(col)
+        iy = coreai.round_(row)
+        neg_half = coreai.constant(-0.5, dtype=np.float32)
+        in_x = coreai.broadcasting_and(
+            coreai.broadcasting_greater(ix, neg_half),
+            coreai.broadcasting_greater(
+                coreai.constant(float(in_w) - 0.5, dtype=np.float32), ix
+            ),
+        )
+        in_y = coreai.broadcasting_and(
+            coreai.broadcasting_greater(iy, neg_half),
+            coreai.broadcasting_greater(
+                coreai.constant(float(in_h) - 0.5, dtype=np.float32), iy
+            ),
+        )
+        in_bounds = coreai.expand_dims(coreai.broadcasting_and(in_x, in_y), [1])
+        out = coreai.broadcasting_where(
+            in_bounds, out, coreai.constant(0.0, dtype=np.float32)
+        )
     return out if f32 else coreai.cast(out, elem)
 
 

@@ -93,57 +93,17 @@ class _Match:
     nodes: list[onnx.NodeProto] = field(default_factory=list)  # all matched nodes
 
 
-def _match_upward(
-    softmax: onnx.NodeProto, idx: _GraphIndex
-) -> tuple[onnx.NodeProto, str | None, float, list[onnx.NodeProto]] | None:
-    """Match the producer chain MatMul -> [Mul|Div] -> [Add] above *softmax*.
-
-    Returns (scores_matmul, mask_name, scale, matched_nodes) or None.
-    """
-    matched: list[onnx.NodeProto] = []
-    cur = softmax.input[0]
+def _match_scores(
+    cur: str, idx: _GraphIndex
+) -> tuple[onnx.NodeProto, float, list[onnx.NodeProto]] | None:
+    """Match the optional scale Mul/Div and the scores MatMul ending at *cur*."""
     if not idx.is_internal(cur):
         return None
     node = idx.by_output.get(cur)
     if node is None:
         return None
 
-    mask: str | None = None
-    if node.op_type == "Add":
-        # One operand continues the chain; the other is the additive mask.
-        chain = None
-        for i in (0, 1):
-            cand = idx.by_output.get(node.input[i])
-            if (
-                cand is not None
-                and cand.op_type in ("MatMul", "Mul", "Div")
-                and idx.is_internal(node.input[i])
-            ):
-                chain = node.input[i]
-                mask = node.input[1 - i]
-                break
-        if chain is None or mask is None:
-            return None
-        # The mask must not broadcast the scores up to a larger shape: the
-        # fused output must keep the chain operand's exact shape.
-        out_dims, chain_dims = idx.dims(node.output[0]), idx.dims(chain)
-        if out_dims is None or out_dims != chain_dims:
-            return None
-        mask_dims = idx.dims(mask)
-        if mask_dims is None or len(mask_dims) > len(out_dims):
-            return None
-        # The lowering materializes every fused operand through its pad+slice
-        # barrier, which needs fully static dims; query/key/value are checked
-        # in _match, and the mask must be too or conversion of the fused node
-        # hard-fails on a model that converts fine unfused.
-        if not all(isinstance(d, int) for d in mask_dims):
-            return None
-        matched.append(node)
-        cur = chain
-        node = idx.by_output.get(cur)
-        if node is None:  # Defensive guard for inconsistent index metadata.
-            return None
-
+    matched: list[onnx.NodeProto] = []
     scale = 1.0
     if node.op_type in ("Mul", "Div"):
         if node.op_type == "Mul":
@@ -164,15 +124,62 @@ def _match_upward(
         if not idx.is_internal(chain):
             return None
         matched.append(node)
-        cur = chain
-        node = idx.by_output.get(cur)
+        node = idx.by_output.get(chain)
         if node is None:
             return None
 
     if node.op_type != "MatMul":
         return None
     matched.append(node)
-    return node, mask, scale, matched
+    return node, scale, matched
+
+
+def _match_upward(
+    softmax: onnx.NodeProto, idx: _GraphIndex
+) -> tuple[onnx.NodeProto, str | None, float, list[onnx.NodeProto]] | None:
+    """Match the producer chain MatMul -> [Mul|Div] -> [Add] above *softmax*.
+
+    Returns (scores_matmul, mask_name, scale, matched_nodes) or None.
+    """
+    cur = softmax.input[0]
+    if not idx.is_internal(cur):
+        return None
+    node = idx.by_output.get(cur)
+    if node is None:
+        return None
+
+    if node.op_type == "Add":
+        # One operand continues the chain; the other is the additive mask.
+        # Try both operands because the mask itself may be produced by Mul/Div.
+        out_dims = idx.dims(node.output[0])
+        if out_dims is None:
+            return None
+        for i in (0, 1):
+            chain, mask = node.input[i], node.input[1 - i]
+            # The mask must not broadcast the scores up to a larger shape: the
+            # fused output must keep the chain operand's exact shape.
+            if idx.dims(chain) != out_dims:
+                continue
+            mask_dims = idx.dims(mask)
+            if mask_dims is None or len(mask_dims) > len(out_dims):
+                continue
+            # The lowering materializes every fused operand through its
+            # pad+slice barrier, which needs fully static dims; query/key/value
+            # are checked in _match, and the mask must be too or conversion of
+            # the fused node hard-fails on a model that converts fine unfused.
+            if not all(isinstance(d, int) for d in mask_dims):
+                continue
+            scores = _match_scores(chain, idx)
+            if scores is not None:
+                scores_matmul, scale, score_nodes = scores
+                return scores_matmul, mask, scale, [node, *score_nodes]
+        return None
+
+    scores = _match_scores(cur, idx)
+    if scores is None:
+        return None
+    scores_matmul, scale, score_nodes = scores
+    return scores_matmul, None, scale, score_nodes
 
 
 def _match_downward(
@@ -418,10 +425,8 @@ def _fuse_graph(
     # info dropped. For scalars only size-1 initializers survive (kept in
     # local_scalars), so every other local binding drops its outer scalar.
     bindings = _local_bindings(graph)
-    for n in graph.node:
-        for out in n.output:
-            if out not in local_infos:
-                infos.pop(out, None)
+    for name in bindings - local_infos.keys():
+        infos.pop(name, None)
     _drop_shadowed_scalars(scalars, bindings, local_scalars)
     idx = _GraphIndex.build(graph, infos, scalars)
     consumers = _build_consumers(graph)

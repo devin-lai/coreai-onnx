@@ -311,6 +311,22 @@ async def test_shrink_and_thresholded_relu():
     await assert_parity(thresholded_relu, {"x": x}, rtol=0.0, atol=0.0)
 
 
+@pytest.mark.parametrize(
+    ("x", "attrs"),
+    [
+        (
+            np.array([-3, -2, -1, 0, 1, 2, 3], dtype=np.int32),
+            {"lambd": 1.5, "bias": 1.5},
+        ),
+        (np.array([0, 1, 2, 3, 4], dtype=np.uint8), {"lambd": 1.5, "bias": 1.0}),
+        (np.array([0, 1, 2, 3, 4], dtype=np.uint8), {"lambd": 1.5, "bias": 1.5}),
+    ],
+)
+async def test_shrink_integer_fractional_attrs(x, attrs):
+    model = single_op_model("Shrink", {"x": x}, attrs=attrs)
+    await assert_parity(model, {"x": x}, rtol=0.0, atol=0.0)
+
+
 # ---------------------------------------------------------------------------
 # Fix 1 — Softplus / Mish large-input stability (overflow guard)
 # ---------------------------------------------------------------------------

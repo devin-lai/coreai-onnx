@@ -237,6 +237,8 @@ def replace_topk(
     axis = normalize_axis(node_attrs.get("axis", -1), rank)
     descending = bool(node_attrs.get("largest", 1))
     k = int(_require_const(k_v, "TopK", "'k' input").reshape(-1)[0])
+    if k < 0:
+        raise ValueError(f"TopK: k must be non-negative, got {k}")
     dim = tensor_type(x).shape[axis]
     if dim >= 0 and k > dim:
         raise ValueError(f"TopK: k={k} exceeds axis {axis} dimension {dim}")
@@ -251,7 +253,8 @@ def replace_topk(
     # One sort, then gather the values — a second coreai.sort would re-sort
     # the whole tensor just to slice the top k.
     values = coreai.gather_along_axis(x, indices, axis)
-    return [values, indices]
+    all_outputs = [values, indices]
+    return [all_outputs[i] for i, name in enumerate(node.output) if name]
 
 
 # ---------------------------------------------------------------------------

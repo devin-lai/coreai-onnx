@@ -14,7 +14,12 @@ import onnx
 from google.protobuf.message import Message
 from onnx import TensorProto, helper, numpy_helper, shape_inference, version_converter
 
-from .._utils import iter_graph_nodes, iter_node_subgraphs, tensor_array
+from .._utils import (
+    iter_graph_nodes,
+    iter_node_subgraphs,
+    iter_subgraph_inputs,
+    tensor_array,
+)
 
 BASELINE_OPSET = 17  # lowerings target opset semantics in the 17-22 window
 MAX_KNOWN_OPSET = 22
@@ -180,10 +185,20 @@ def _upgrade_deprecated_group_norm(model: onnx.ModelProto) -> onnx.ModelProto:
         if len(dims) >= 2 and dims[1].HasField("dim_value"):
             channels[vi.name] = dims[1].dim_value
     inits = {i.name: i for i in model.graph.initializer}
-    expand: dict[str, int] = {}  # scale/bias initializer name -> channel count
+    external_uses: set[str] = {o.name for o in model.graph.output} | {
+        vi.name for vi in model.graph.input
+    }
     for node in model.graph.node:
-        if node.op_type != "GroupNormalization" or node.domain not in ("", "ai.onnx"):
+        if not _is_default_group_norm(node):
+            external_uses.update(node.input)
+        external_uses.update(iter_subgraph_inputs(node))
+    gn_targets: list[tuple[int, str, str]] = []
+    channels_per_init: dict[str, set[int]] = {}
+    for node in model.graph.node:
+        if not _is_default_group_norm(node):
             continue
+        if len(node.input) < 3:
+            return model
         c = channels.get(node.input[0])
         if c is None:
             return model
@@ -198,20 +213,54 @@ def _upgrade_deprecated_group_norm(model: onnx.ModelProto) -> onnx.ModelProto:
             return model
         for name in node.input[1:3]:
             init = inits.get(name)
-            if (
-                init is None
-                or len(init.dims) != 1
-                or init.dims[0] != num_groups
-                or expand.setdefault(name, c) != c
-            ):
+            if init is None or len(init.dims) != 1 or init.dims[0] != num_groups:
                 return model
+            channels_per_init.setdefault(name, set()).add(c)
+        gn_targets.append((c, node.input[1], node.input[2]))
     model = version_converter.convert_version(model, 21)
     inits = {i.name: i for i in model.graph.initializer}
-    for name, c in expand.items():
-        arr = tensor_array(inits[name])
-        inits[name].CopyFrom(
-            numpy_helper.from_array(np.repeat(arr, c // arr.shape[0]), name)
-        )
+    used_names: set[str] = (
+        set(inits)
+        | {vi.name for vi in model.graph.input}
+        | {vi.name for vi in model.graph.output}
+        | {vi.name for vi in model.graph.value_info}
+        | {name for n in model.graph.node for name in (*n.input, *n.output)}
+    )
+    expanded_in_place: set[str] = set()
+    cloned: dict[tuple[str, int], str] = {}
+
+    def _unique_name(base: str) -> str:
+        cand = base
+        idx = 1
+        while cand in used_names:
+            cand = f"{base}_{idx}"
+            idx += 1
+        used_names.add(cand)
+        return cand
+
+    gn_nodes = [n for n in model.graph.node if _is_default_group_norm(n)]
+    for node, (c, scale_name, bias_name) in zip(gn_nodes, gn_targets, strict=True):
+        for slot, name in ((1, scale_name), (2, bias_name)):
+            if name not in external_uses and len(channels_per_init[name]) == 1:
+                if name not in expanded_in_place:
+                    arr = tensor_array(inits[name])
+                    inits[name].CopyFrom(
+                        numpy_helper.from_array(np.repeat(arr, c // arr.shape[0]), name)
+                    )
+                    expanded_in_place.add(name)
+            else:
+                key = (name, c)
+                new_name = cloned.get(key)
+                if new_name is None:
+                    new_name = _unique_name(f"{name}_gn_c{c}")
+                    arr = tensor_array(inits[name])
+                    model.graph.initializer.append(
+                        numpy_helper.from_array(
+                            np.repeat(arr, c // arr.shape[0]), new_name
+                        )
+                    )
+                    cloned[key] = new_name
+                node.input[slot] = new_name
     return model
 
 

@@ -818,3 +818,77 @@ def test_fuse_attention_skips_inference_without_softmax(monkeypatch):
     monkeypatch.setattr(onnx.shape_inference, "infer_shapes", _boom)
     fused = fuse_attention(model)
     assert _op_types(fused) == ["Relu"]
+
+
+def test_fuse_attention_matches_when_mul_mask_is_first_add_input():
+    # When the additive mask is itself produced by an internal Mul/Div node and
+    # sits in Add.input[0], the matcher must still inspect Add.input[1].
+    B, H, L, E = 1, 2, 4, 8
+    model = _model(
+        [
+            helper.make_node("Mul", ["mask_in", "neg_big"], ["mask"]),
+            helper.make_node("MatMul", ["q", "kt"], ["scores"]),
+            helper.make_node("Mul", ["scores", "scale"], ["scaled"]),
+            helper.make_node("Add", ["mask", "scaled"], ["masked"]),
+            helper.make_node("Softmax", ["masked"], ["probs"], axis=-1),
+            helper.make_node("MatMul", ["probs", "v"], ["out"]),
+        ],
+        [
+            _vi("q", [B, H, L, E]),
+            _vi("kt", [B, H, E, L]),
+            _vi("v", [B, H, L, E]),
+            _vi("mask_in", [B, 1, L, L]),
+        ],
+        [_vi("out", [B, H, L, E])],
+        [
+            numpy_helper.from_array(np.array(0.25, dtype=np.float32), "scale"),
+            numpy_helper.from_array(np.array(-1e4, dtype=np.float32), "neg_big"),
+        ],
+    )
+    fused = fuse_attention(model)
+    sdpa = [n for n in fused.graph.node if n.op_type == "ScaledDotProductAttention"]
+    assert len(sdpa) == 1
+    assert sdpa[0].input[3] == "mask"
+
+
+def test_no_fuse_attention_when_unshaped_subgraph_input_shadows_outer_info():
+    # A subgraph formal input with no shape must drop the outer tensor's
+    # _TensorInfo of the same name so shape checks cannot read stale outer dims.
+    B, H, L, E = 1, 2, 4, 8
+    body = helper.make_graph(
+        [
+            helper.make_node("MatMul", ["q", "kt"], ["scores"]),
+            helper.make_node("Softmax", ["scores"], ["probs"], axis=-1),
+            helper.make_node("MatMul", ["probs", "v"], ["out"]),
+        ],
+        "body",
+        [helper.make_tensor_value_info("q", TensorProto.FLOAT, None)],
+        [_vi("out", [B, H, L, E])],
+    )
+    model = _model(
+        [
+            helper.make_node(
+                "If",
+                ["cond"],
+                ["out"],
+                then_branch=body,
+                else_branch=helper.make_graph(
+                    [helper.make_node("Identity", ["v"], ["e_out"])],
+                    "else_g",
+                    [],
+                    [_vi("e_out", [B, H, L, E])],
+                ),
+            )
+        ],
+        [
+            helper.make_tensor_value_info("cond", TensorProto.BOOL, []),
+            _vi("q", [B, H, L, E]),
+            _vi("kt", [B, H, E, L]),
+            _vi("v", [B, H, L, E]),
+        ],
+        [_vi("out", [B, H, L, E])],
+    )
+    fused = fuse_attention(model)
+    (if_node,) = fused.graph.node
+    (then_g,) = [a.g for a in if_node.attribute if a.name == "then_branch"]
+    assert "ScaledDotProductAttention" not in [n.op_type for n in then_g.node]

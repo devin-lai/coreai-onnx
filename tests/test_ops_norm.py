@@ -228,6 +228,38 @@ def test_group_norm_target_shape_uses_coreai_values():
     assert "coreai.reshape" in text
 
 
+async def test_group_norm_rank2_nc():
+    # ONNX GroupNormalization allows rank-2 (N, C) inputs with no spatial dims.
+    x = np.arange(1, 9, dtype=np.float32).reshape(2, 4)
+    model = single_op_model(
+        "GroupNormalization",
+        {"x": x},
+        attrs={"num_groups": 2},
+        initializers={
+            "scale": np.array([1.0, 2.0, 0.5, 1.5], dtype=np.float32),
+            "bias": np.array([0.1, -0.2, 0.3, -0.4], dtype=np.float32),
+        },
+    )
+    model.graph.output[0].CopyFrom(
+        onnx.helper.make_tensor_value_info("out0", onnx.TensorProto.FLOAT, x.shape)
+    )
+    await assert_parity(model, {"x": x}, rtol=1e-3, atol=1e-3)
+
+
+async def test_batch_norm_mixed_f32_input_f16_params():
+    # Opset 15+ allows X and scale/B/mean/var to have distinct float types.
+    rng = np.random.default_rng(_seed("bn-mixed-f32-f16"))
+    x = rng.standard_normal((1, 4, 3, 3)).astype(np.float32)
+    inits = {
+        "scale": rng.uniform(0.5, 1.5, 4).astype(np.float16),
+        "b": rng.standard_normal(4).astype(np.float16),
+        "mean": rng.standard_normal(4).astype(np.float16),
+        "var": rng.uniform(0.5, 2.0, 4).astype(np.float16),
+    }
+    model = single_op_model("BatchNormalization", {"x": x}, initializers=inits)
+    await assert_parity(model, {"x": x}, rtol=1e-2, atol=1e-2)
+
+
 # ---------------------------------------------------------------------------
 # LpNormalization / MeanVarianceNormalization
 # ---------------------------------------------------------------------------

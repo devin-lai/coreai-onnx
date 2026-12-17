@@ -168,6 +168,19 @@ async def test_reshape_runtime_shape_zero_higher_rank():
     await assert_parity(model, {"x": x, "shape": np.array([0, 3, 1], dtype=np.int64)})
 
 
+async def test_reshape_const_zero_copies_dynamic_input_dim():
+    # Constant shape [0, -1] copying a dynamic batch dim falls back to runtime
+    # get_shape resolution instead of failing conversion.
+    x = np.arange(24, dtype=np.float32).reshape(4, 2, 3)
+    model = _manual_model(
+        [helper.make_node("Reshape", ["x", "shape"], ["out0"])],
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, ["B", 2, 3])],
+        ["out0"],
+        initializers={"shape": np.array([0, -1], dtype=np.int64)},
+    )
+    await assert_parity(model, {"x": x})
+
+
 # ---------------------------------------------------------------------------
 # Transpose
 # ---------------------------------------------------------------------------
@@ -1446,3 +1459,67 @@ def test_pad_duplicate_axes():
     converter.add_onnx_model(model)
     with pytest.raises(ConversionError, match="duplicate"):
         converter.to_coreai()
+
+
+async def test_split_with_omitted_optional_output():
+    # ONNX allows "" placeholders in Split outputs; only requested slots bind.
+    x = np.arange(6, dtype=np.float32)
+    # Explicit split input
+    g_split = helper.make_graph(
+        [helper.make_node("Split", ["x", "s"], ["a", "", "c"], axis=0)],
+        "split_omit",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [6])],
+        [
+            helper.make_tensor_value_info("a", TensorProto.FLOAT, [1]),
+            helper.make_tensor_value_info("c", TensorProto.FLOAT, [3]),
+        ],
+        initializer=[onnx.numpy_helper.from_array(np.array([1, 2, 3], np.int64), "s")],
+    )
+    m_split = helper.make_model(
+        g_split, opset_imports=[helper.make_opsetid("", 22)], ir_version=10
+    )
+    a, c = await run_aimodel(m_split, {"x": x})
+    np.testing.assert_array_equal(a, x[:1])
+    np.testing.assert_array_equal(c, x[3:])
+
+    # Implicit equal split (opset 17): count all output slots including "".
+    g_eq = helper.make_graph(
+        [helper.make_node("Split", ["x"], ["a", "", "c"], axis=0)],
+        "split_omit_eq",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [6])],
+        [
+            helper.make_tensor_value_info("a", TensorProto.FLOAT, [2]),
+            helper.make_tensor_value_info("c", TensorProto.FLOAT, [2]),
+        ],
+    )
+    m_eq = helper.make_model(
+        g_eq, opset_imports=[helper.make_opsetid("", 17)], ir_version=10
+    )
+    a2, c2 = await run_aimodel(m_eq, {"x": x})
+    np.testing.assert_array_equal(a2, x[:2])
+    np.testing.assert_array_equal(c2, x[4:])
+
+
+@pytest.mark.ir
+def test_constant_lowering_narrows_int64_sentinels():
+    from coreai_onnx._ir import InsertionPoint, Location, Module
+    from coreai_onnx._lowerings._shape import replace_constant
+    from coreai_onnx.converter import Context
+
+    with Context():
+        mod = Module.create()
+        with InsertionPoint(mod.body):
+            v1 = replace_constant(
+                {},
+                helper.make_node("Constant", [], ["c1"], value_int=INT64_MAX),
+                Location.unknown(),
+            )
+            v2 = replace_constant(
+                {},
+                helper.make_node(
+                    "Constant", [], ["c2"], value_ints=[0, INT64_MAX, INT64_MIN]
+                ),
+                Location.unknown(),
+            )
+    assert "si32" in str(v1.type)
+    assert "3xsi32" in str(v2.type)
